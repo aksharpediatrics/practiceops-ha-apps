@@ -1,0 +1,5 @@
+playwright>=1.55
+pyotp>=2.9
+opencv-python-headless>=4.12
+numpy>=2.3
+keyring>=25.6
