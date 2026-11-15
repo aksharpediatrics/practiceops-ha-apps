@@ -10,7 +10,7 @@ import re
 import esphome.codegen as cg
 from esphome.components import binary_sensor, sensor, socket, web_server_base
 from esphome.components import time as time_
-from esphome.components.esp32 import include_builtin_idf_component
+from esphome.components.esp32 import include_builtin_idf_component, require_fatfs, require_vfs_dir
 from esphome.components.web_server_base import CONF_WEB_SERVER_BASE_ID
 import esphome.config_validation as cv
 from esphome.const import (
@@ -107,9 +107,13 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID], base)
     await cg.register_component(var, config)
 
-    # ESPHome leaves the SD card and FAT filesystem parts of ESP-IDF out unless a component asks for them.
+    # ESPHome leaves the SD card and FAT filesystem parts of ESP-IDF out unless a component asks for them,
+    # and switches off folder support (mkdir, opendir, stat...) unless required: without it they link to
+    # stubs that always fail.
     for name in ("fatfs", "sdmmc", "esp_driver_sdspi", "esp_driver_sdmmc", "wear_levelling"):
         include_builtin_idf_component(name)
+    require_fatfs()
+    require_vfs_dir()
 
     cg.add(var.set_pins(config[CONF_CS_PIN], config[CONF_CLK_PIN], config[CONF_MOSI_PIN], config[CONF_MISO_PIN]))
     cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
