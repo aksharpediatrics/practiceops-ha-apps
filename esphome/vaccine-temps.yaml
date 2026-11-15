@@ -89,12 +89,14 @@ time:
     timezone: America/New_York
     on_time_sync:
       then:
-        - ds1307.write_time: rtc
+        - ds1307.write_time:
+            id: rtc
   - platform: homeassistant
     timezone: America/New_York
     on_time_sync:
       then:
-        - ds1307.write_time: rtc
+        - ds1307.write_time:
+            id: rtc
 
 # microSD card module (3.3 V): CS = GPIO5, SCK = GPIO18, MOSI = GPIO23, MISO = GPIO19, VCC = 3V3, GND = GND.
 # Use a FAT32 card (8 to 32 GB). Each minute: local time, UTC offset, fridge and freezer in degrees C; a
