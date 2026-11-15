@@ -1,7 +1,11 @@
-# Vaccine fridge and freezer: one ESP32 with two FS200-SHT10 probes.
+# Vaccine fridge and freezer: one ESP32 with two FS200-SHT10 probes, plus a microSD card that keeps its own
+# record (a CSV line every minute, one file per day) and a DS3231 clock so that record keeps the right time
+# through Wi-Fi and power outages. Files: http://vaccine-temps.local/sdlog
 #
 # The ESPHome "New device" wizard makes the first part (name, board, logger, api, ota). Keep the
 # file it made, delete its wifi: section, and paste everything from "Paste from here" at the end.
+# The SD card logger needs the ESP-IDF framework, ESPHome's default; if the wizard's esp32: section says
+# "type: arduino", change it to "type: esp-idf".
 
 esphome:
   name: vaccine-temps
@@ -9,6 +13,8 @@ esphome:
 
 esp32:
   board: esp32dev
+  framework:
+    type: esp-idf
 
 logger:
 
@@ -38,8 +44,8 @@ wifi:
 captive_portal:
 
 external_components:
-  - source: github://aksharpediatrics/practiceops-ha-apps@sht1x-1.0.0
-    components: [sht1x]
+  - source: github://aksharpediatrics/practiceops-ha-apps@sd-logger-1.0.0
+    components: [sht1x, sd_logger]
 
 # Wires on each probe: red = 3V3, black = GND, green = data, yellow = clock,
 # and a 10k resistor from each green (data) wire to 3V3.
@@ -49,6 +55,7 @@ sensor:
     clock_pin: GPIO26
     update_interval: 60s
     temperature:
+      id: fridge_temp
       name: Vaccine fridge temperature
     humidity:
       name: Vaccine fridge humidity
@@ -58,6 +65,7 @@ sensor:
     clock_pin: GPIO33
     update_interval: 60s
     temperature:
+      id: freezer_temp
       name: Vaccine freezer temperature
     humidity:
       name: Vaccine freezer humidity
@@ -65,3 +73,41 @@ sensor:
   - platform: wifi_signal
     name: Wi-Fi signal
     update_interval: 300s
+
+# DS3231 clock module: VCC = 3V3, GND = GND, SDA = GPIO21, SCL = GPIO22, with its coin cell fitted.
+# It is read when the ESP32 starts (and every 15 minutes) and set again whenever the time comes from the
+# internet or Home Assistant, so readings written during an outage still get the right time.
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+
+time:
+  - platform: ds1307  # the DS3231 keeps time the same way
+    id: rtc
+    timezone: America/New_York
+  - platform: sntp
+    timezone: America/New_York
+    on_time_sync:
+      then:
+        - ds1307.write_time: rtc
+  - platform: homeassistant
+    timezone: America/New_York
+    on_time_sync:
+      then:
+        - ds1307.write_time: rtc
+
+# microSD card module (3.3 V): CS = GPIO5, SCK = GPIO18, MOSI = GPIO23, MISO = GPIO19, VCC = 3V3, GND = GND.
+# Use a FAT32 card (8 to 32 GB). Each minute: local time, UTC offset, fridge and freezer in degrees C; a
+# blank value means that probe did not answer. Files are /YYYY/MM/DD.CSV on the card: pull the card, or
+# download a day from http://vaccine-temps.local/sdlog. A backup record, not the certified VFC data logger.
+sd_logger:
+  time_id: rtc
+  columns:
+    - name: fridge_c
+      sensor: fridge_temp
+    - name: freezer_c
+      sensor: freezer_temp
+  card_ok:
+    name: SD card recording
+  free_space:
+    name: SD card free space
