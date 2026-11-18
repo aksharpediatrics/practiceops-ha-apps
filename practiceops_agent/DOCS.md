@@ -37,8 +37,8 @@ each fridge and freezer (Vaccines → Temperatures) after its first readings arr
 2. Here, open the **Configuration** tab and paste:
    - **PracticeOps token**: the token you just copied.
    - **UniFi Access API key** and **UniFi Network API key**: the two keys you created in UniFi. The
-     Access key needs permission to edit users and credentials (cards) and to view devices and access
-     policies.
+     Access key needs permission to edit users and credentials (cards), to view devices and access
+     policies, and to view system logs (that's how badge taps reach PracticeOps timekeeping).
 3. Click **Save**, then go to the **Info** tab and click **Start**. Turn on **Start on boot** and
    **Watchdog**.
 4. The **Log** tab should say `started`. Within a minute, PracticeOps → Admin → Network shows

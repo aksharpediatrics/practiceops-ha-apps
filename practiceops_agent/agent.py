@@ -51,7 +51,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 DATA = os.environ.get("AGENT_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -69,6 +69,12 @@ FULL_EVERY_SECONDS = 290      # full dashboard
 ENROLL_WAIT_SECONDS = 90      # how long to wait for the card tap when enrolling
 SYNC_RETRY_SECONDS = 600      # a failed daily user sync is tried again after this
 TEMPS_EVERY_SECONDS = 300     # temperatures go to PracticeOps this often
+DOOR_LOG_EVERY_SECONDS = 60   # badge taps: the console's door log is read this often
+DOOR_LOG_PAGE = 100           # door-log entries per page
+DOOR_LOG_MAX_PAGES = 30       # at most this many pages per read (the first read goes back two weeks)
+DOOR_LOG_HINT = ("Badge taps need the UniFi Access API key to include 'View System Logs'. In UniFi Access > Settings > "
+                 "General > Advanced > API Token, create a key with that permission (and the user and card ones) "
+                 "and paste it in this App's Configuration tab.")
 TEMP_BUCKET = timedelta(minutes=5)
 TEMPS_FIRST_RUN = timedelta(hours=6)  # on the very first run, send this much history
 TEMPS_MAX_GAP = timedelta(days=7)     # never more than this (Home Assistant keeps 10 days)
@@ -189,6 +195,13 @@ class Access:
         msg = (out or {}).get("msg") if isinstance(out, dict) else None
         code = (out or {}).get("code") if isinstance(out, dict) else None
         raise Refused(f"UniFi Access said: {msg or 'no answer'} ({code or status})")
+
+    def door_log(self, since: int, until: int, page: int) -> list[dict]:
+        """One page of door openings (badge taps) between two unix times, as the console logged them."""
+        data = self.call("POST", f"/system/logs?page_size={DOOR_LOG_PAGE}&page_num={page}",
+                         {"topic": "door_openings", "since": since, "until": until})
+        hits = data.get("hits") if isinstance(data, dict) else None
+        return [h for h in hits or [] if isinstance(h, dict)]
 
     def readers(self) -> list[dict]:
         """The devices a card can be tapped on. UniFi labels them differently by model and firmware, so a
@@ -556,6 +569,29 @@ class Agent:
         # PracticeOps normally holds the poll open; if it answered at once with nothing, don't spin.
         return 0 if todo or time.monotonic() - asked > 5 else 5
 
+    # Badge taps: the console's door log, read every minute in office hours (overnight taps at opening).
+    def door_log_step(self):
+        """Ask PracticeOps where to start (just before the newest tap it has, or two weeks back the first time),
+        read the console's door log up to now, and send it page by page. PracticeOps skips taps it already has."""
+        start = int((self.ops.call("/office-agent/unifi/door-log", {"hits": []}) or {}).get("since") or 0)
+        until = int(time.time())
+        start = start or until - 14 * 86400
+        new = punches = 0
+        for page in range(1, DOOR_LOG_MAX_PAGES + 1):
+            try:
+                hits = self.access.door_log(start, until, page)
+            except Refused as exc:
+                raise Refused(f"{exc}. {DOOR_LOG_HINT}" if "UNAUTHORIZED" in str(exc).upper()
+                              or "FORBIDDEN" in str(exc).upper() or "403" in str(exc) else str(exc)) from None
+            if hits:
+                out = self.ops.call("/office-agent/unifi/door-log", {"hits": hits}) or {}
+                new, punches = new + int(out.get("new") or 0), punches + int(out.get("punches") or 0)
+            if len(hits) < DOOR_LOG_PAGE:
+                break
+        if new:
+            log(f"Door log: {new} new tap(s) sent, {punches} became punches")
+        return DOOR_LOG_EVERY_SECONDS
+
     # UniFi Network: the live point each minute and the full dashboard every 5 minutes.
     def network_step(self):
         started = time.monotonic()
@@ -713,6 +749,8 @@ class Agent:
         threads = []
         if self.access:
             threads.append(threading.Thread(target=self.run_loop, args=("Access", self.access_step), daemon=True))
+            threads.append(threading.Thread(target=self.run_loop, args=("Door log", self.door_log_step),
+                                            daemon=True))
         if self.network:
             threads.append(threading.Thread(target=self.run_loop, args=("Network", self.network_step), daemon=True))
         if self.ha:

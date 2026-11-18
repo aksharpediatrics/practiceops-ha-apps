@@ -109,3 +109,45 @@ def test_readers_are_offered_even_when_unifi_labels_them_differently():
     assert [r["name"] for r in a.readers()] == ["Back"]
     a.call = lambda method, path, body=None, allow_failure=False: [[hub]]
     assert [r["name"] for r in a.readers()] == ["UA-HUB-1"]  # better to offer something than nothing
+
+
+def test_door_log_is_read_from_where_practiceops_says_and_sent_page_by_page():
+    sent = []
+
+    class Ops:
+        def call(self, path, body=None, timeout=120):
+            sent.append((path, len(body["hits"])))
+            return {"since": 1_700_000_000, "new": len(body["hits"]), "punches": 1}
+
+    pages = {1: [{"_id": str(i)} for i in range(agent.DOOR_LOG_PAGE)], 2: [{"_id": "last"}]}
+    asked = []
+
+    class Access:
+        def door_log(self, since, until, page):
+            asked.append((since, page))
+            return pages.get(page, [])
+
+    a = agent.Agent.__new__(agent.Agent)
+    a.ops, a.access = Ops(), Access()
+    assert a.door_log_step() == agent.DOOR_LOG_EVERY_SECONDS
+    assert asked == [(1_700_000_000, 1), (1_700_000_000, 2)]  # stops after a short page
+    assert sent == [("/office-agent/unifi/door-log", 0), ("/office-agent/unifi/door-log", agent.DOOR_LOG_PAGE),
+                    ("/office-agent/unifi/door-log", 1)]
+
+
+def test_door_log_says_which_key_permission_is_missing():
+    class Ops:
+        def call(self, path, body=None, timeout=120):
+            return {"since": 1}
+
+    class Access:
+        def door_log(self, since, until, page):
+            raise agent.Refused("UniFi Access said: no permission (CODE_UNAUTHORIZED)")
+
+    a = agent.Agent.__new__(agent.Agent)
+    a.ops, a.access = Ops(), Access()
+    try:
+        a.door_log_step()
+        raise AssertionError("expected Refused")
+    except agent.Refused as exc:
+        assert "View System Logs" in str(exc)

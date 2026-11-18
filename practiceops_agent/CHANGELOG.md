@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.0
+
+- Badge taps for PracticeOps timekeeping: the agent reads the UniFi Access door log every minute in office
+  hours and sends new taps (overnight taps when the office opens). The first read goes back two weeks, so
+  taps from before this update fill in too. Needs 'View System Logs' on the UniFi Access API key.
+
 ## 2.5.0
 
 - Camera pictures for PracticeOps: the latest picture of each camera every 30 seconds in office hours,
