@@ -47,12 +47,12 @@ external_components:
   - source: github://aksharpediatrics/practiceops-ha-apps@sd-logger-1.0.0
     components: [sht1x, sd_logger]
 
-# Wires on each probe: red = 3V3, black = GND, green = data, yellow = clock,
-# and a 10k resistor from each green (data) wire to 3V3.
+# Wires on each probe: red = 3V3, black = GND, green = data, yellow = clock. No pull-up resistor was needed.
+# As installed at the office (Nov 25, 2026): the fridge probe is on GPIO32/33 and the freezer probe on GPIO25/26.
 sensor:
   - platform: sht1x
-    data_pin: GPIO25
-    clock_pin: GPIO26
+    data_pin: GPIO32
+    clock_pin: GPIO33
     update_interval: 60s
     temperature:
       id: fridge_temp
@@ -61,8 +61,8 @@ sensor:
       name: Vaccine fridge humidity
 
   - platform: sht1x
-    data_pin: GPIO32
-    clock_pin: GPIO33
+    data_pin: GPIO25
+    clock_pin: GPIO26
     update_interval: 60s
     temperature:
       id: freezer_temp
