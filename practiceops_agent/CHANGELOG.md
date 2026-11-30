@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.0
+
+- Reads the red temperature displays on the vaccine fridge and freezer from the vaccine camera every minute,
+  day and night, all inside the office. Home Assistant gets "Fridge display temperature" and "Freezer display
+  temperature", plus "Display check", which turns on when a display and its probe disagree by more than 3 °C
+  for 15 minutes. A display that can't be read cleanly (someone in front of it, glare) shows as unavailable
+  rather than a guess. These sensors are not sent to PracticeOps.
+
 ## 2.6.0
 
 - Badge taps for PracticeOps timekeeping: the agent reads the UniFi Access door log every minute in office

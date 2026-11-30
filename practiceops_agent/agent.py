@@ -24,6 +24,10 @@ so the PracticeOps server can sleep at night; outside those hours it just waits.
     and a picture whenever a camera's motion, doorbell or sound sensor goes off (checked every 5 seconds,
     at most one a minute per camera). Events outside office hours are kept on the Pi (up to 300) and
     sent when the office opens.
+  * Fridge and freezer displays, around the clock and only inside the office: every minute the vaccine camera's
+    full picture is read for the red temperature displays on the two units (display_reader.py), and Home
+    Assistant gets "Fridge display temperature", "Freezer display temperature" and "Display check" (on when a
+    display and its probe disagree by more than 3 °C for 15 minutes). Nothing about this leaves the office.
 
 Door taps never come through here; the UniFi readers and console decide those on their own.
 
@@ -31,7 +35,7 @@ Before anything leaves the office, every "x_" field (UniFi's passphrases and key
 MAC address is replaced with a stable token. Card tokens never leave the office; only a card's printed
 ID does. Keys come from the App's Configuration tab (/data/options.json) and are never logged.
 
-Standard library only, so there is nothing to install or update but Python itself.
+Standard library only, except Pillow for decoding camera pictures for the display reader.
 """
 from __future__ import annotations
 
@@ -51,7 +55,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-VERSION = "2.6.0"
+VERSION = "2.7.0"
 DATA = os.environ.get("AGENT_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -94,6 +98,18 @@ EVENT_COOLDOWN_SECONDS = 60   # at most one event picture a minute per camera
 CAMERA_WIDTH = 640
 QUEUE_MAX = 300               # event pictures kept on the Pi while the office is closed
 QUEUE_DIR = os.path.join(DATA, "camera_queue")
+DISPLAY_EVERY_SECONDS = 60    # the fridge and freezer displays are read this often, day and night
+DISPLAY_STALE_SECONDS = 600   # a display that hasn't read cleanly for this long shows as unavailable
+DISPLAY_MISMATCH_C = 3.0      # display and probe further apart than this...
+DISPLAY_MISMATCH_SECONDS = 900  # ...for this long turns Display check on
+DISPLAY_CAMERA = "camera.vaccine_clear"  # the vaccine camera's full-resolution stream
+# Where each display sits in that camera's picture: (left, top, right, bottom) as fractions of the width and
+# height, and the unit the controller shows. Measured from the camera's 3840 x 2160 picture on 2026-11-29.
+DISPLAYS = {
+    "fridge": {"name": "Fridge display temperature", "box": (0.6021, 0.7338, 0.6729, 0.7963), "unit": "C"},
+    "freezer": {"name": "Freezer display temperature", "box": (0.6094, 0.1898, 0.6802, 0.2546), "unit": "F"},
+}
+OWN_PREFIX = "practiceops_"   # entities this App creates in Home Assistant (never sent as probe temperatures)
 # Each entity's device, area, manufacturer and model (the REST API's states don't carry them).
 DEVICES_TEMPLATE = (
     "[{% for s in states if s.domain in " + repr(list(SNAPSHOT_DOMAINS)) + " %}"
@@ -359,9 +375,10 @@ class HomeAssistant:
             return {}
         return {row[0]: row[1:] for row in out if isinstance(row, list) and len(row) == 5}
 
-    def picture(self, entity_id: str) -> bytes | None:
-        """The camera's current picture, made 640 pixels wide by Home Assistant (None if it has none)."""
-        req = urllib.request.Request(f"{HA_API}/camera_proxy/{entity_id}?width={CAMERA_WIDTH}",
+    def picture(self, entity_id: str, width: int | None = CAMERA_WIDTH) -> bytes | None:
+        """The camera's current picture, made `width` pixels wide by Home Assistant (None: full size), or None."""
+        query = f"?width={width}" if width else ""
+        req = urllib.request.Request(f"{HA_API}/camera_proxy/{entity_id}{query}",
                                      headers={"Authorization": f"Bearer {self.token}"})
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
@@ -370,6 +387,14 @@ class HomeAssistant:
             return None
         return data if kind.startswith("image/jpeg") and data else None
 
+    def set_state(self, entity_id: str, state, attributes: dict) -> None:
+        """Creates or updates an entity of this App's own (kept until Home Assistant restarts; set again each
+        minute)."""
+        status, _ = _http("POST", f"{HA_API}/states/{entity_id}", {"Authorization": f"Bearer {self.token}"},
+                          {"state": str(state), "attributes": attributes}, timeout=20)
+        if status >= 400:
+            raise RuntimeError(f"Home Assistant answered {status} for {entity_id}")
+
     def temperature_sensors(self, states: list) -> dict[str, dict]:
         """entity_id -> {name, unit} for each temperature sensor with fridge or freezer in its name."""
         out = {}
@@ -377,6 +402,7 @@ class HomeAssistant:
             entity, attrs = s.get("entity_id") or "", s.get("attributes") or {}
             name = str(attrs.get("friendly_name") or entity)
             if (entity.startswith("sensor.") and attrs.get("device_class") == "temperature"
+                    and not entity.startswith("sensor." + OWN_PREFIX)
                     and any(w in (entity + " " + name).lower() for w in TEMP_WORDS)):
                 unit = "F" if "F" in str(attrs.get("unit_of_measurement") or "") else "C"
                 out[entity] = {"name": name[:120], "unit": unit}
@@ -477,6 +503,75 @@ def averages(points: list, start: datetime, end: datetime) -> list[tuple[datetim
             out.append((bucket + TEMP_BUCKET / 2, round(total / covered, 2)))
         bucket = stop
     return out
+
+
+# ------------------------------------------------------------------ fridge and freezer displays
+
+def parse_box(text) -> tuple[float, float, float, float] | None:
+    """"left,top,right,bottom" as fractions of the picture (from the Configuration tab), or None if it's not."""
+    try:
+        box = tuple(float(v) for v in str(text).split(","))
+    except ValueError:
+        return None
+    if len(box) != 4 or not all(0 <= v <= 1 for v in box) or box[0] >= box[2] or box[1] >= box[3]:
+        return None
+    return box
+
+
+def display_settings(options: dict) -> tuple[str, dict]:
+    """The camera and the displays to read, with any boxes or units changed in the Configuration tab."""
+    displays = {k: dict(v) for k, v in DISPLAYS.items()}
+    for key, d in displays.items():
+        box = parse_box(options.get(f"{key}_display_box") or "")
+        if box:
+            d["box"] = box
+        if options.get(f"{key}_display_unit") in ("C", "F"):
+            d["unit"] = options[f"{key}_display_unit"]
+    return (options.get("display_camera") or DISPLAY_CAMERA), displays
+
+
+def to_c(value: float, unit: str) -> float:
+    return (value - 32) * 5 / 9 if unit == "F" else value
+
+
+def probe_for(key: str, sensors: dict[str, dict]) -> str | None:
+    """The probe sensor of the same unit: "freezer" in its name, or "fridge"/"refrigerator" without "freezer"."""
+    for entity, info in sorted(sensors.items()):
+        text = (entity + " " + info.get("name", "")).lower()
+        if key == "freezer" and "freezer" in text:
+            return entity
+        if key == "fridge" and "freezer" not in text and ("fridge" in text or "refrigerator" in text):
+            return entity
+    return None
+
+
+class DisplayTracker:
+    """Turns single reads into steady values: a new number is only taken once two reads in a row agree, a display
+    that hasn't read cleanly for DISPLAY_STALE_SECONDS is unavailable, and a display/probe difference has to last
+    DISPLAY_MISMATCH_SECONDS before it counts."""
+
+    def __init__(self):
+        self.last_read: dict[str, float | None] = {}
+        self.value: dict[str, float | None] = {}
+        self.good_at: dict[str, float] = {}
+        self.apart_since: dict[str, float | None] = {}
+
+    def update(self, key: str, read: float | None, now: float) -> float | None:
+        if read is not None and (read == self.last_read.get(key) or read == self.value.get(key)):
+            self.value[key], self.good_at[key] = read, now
+        self.last_read[key] = read
+        if now - self.good_at.get(key, -1e18) > DISPLAY_STALE_SECONDS:
+            self.value[key] = None
+        return self.value.get(key)
+
+    def mismatch(self, key: str, difference_c: float | None, now: float) -> bool:
+        if difference_c is None or abs(difference_c) <= DISPLAY_MISMATCH_C:
+            self.apart_since[key] = None
+            return False
+        since = self.apart_since.get(key)
+        if since is None:
+            self.apart_since[key] = since = now
+        return now - since >= DISPLAY_MISMATCH_SECONDS
 
 
 # ------------------------------------------------------------------ the loops
@@ -745,6 +840,66 @@ class Agent:
         if files:
             log(f"Cameras: sent {len(files)} event picture(s) from while the office was closed")
 
+    # Fridge and freezer displays: every minute, day and night, all inside the office.
+    def display_step(self, camera: str, displays: dict, tracker: DisplayTracker, probes: dict, now: float) -> dict:
+        """Reads the displays once and updates this App's sensors in Home Assistant. Returns {key: value}."""
+        import display_reader
+        jpeg = self.ha.picture(camera, width=None)
+        reads = (display_reader.read_picture(jpeg, {k: d["box"] for k, d in displays.items()}) if jpeg
+                 else {k: None for k in displays})
+        values, problems = {}, {}
+        for key, d in displays.items():
+            value = values[key] = tracker.update(key, reads.get(key), now)
+            probe_c = difference = None
+            if probes.get(key):
+                st = self.ha.get(f"/states/{probes[key]}") or {}
+                unit = "F" if "F" in str((st.get("attributes") or {}).get("unit_of_measurement") or "") else "C"
+                try:
+                    probe_c = to_c(float(st.get("state")), unit)
+                except (TypeError, ValueError):
+                    probe_c = None
+            if value is not None and probe_c is not None:
+                difference = round(to_c(value, d["unit"]) - probe_c, 1)
+            if tracker.mismatch(key, difference, now):
+                problems[key] = difference
+            self.ha.set_state(f"sensor.{OWN_PREFIX}{key}_display", "unavailable" if value is None else value, {
+                "friendly_name": d["name"], "unit_of_measurement": "°" + d["unit"], "device_class": "temperature",
+                "state_class": "measurement", "icon": "mdi:thermometer", "source": f"Read from {camera}",
+                "probe": probes.get(key), "probe_difference_c": difference})
+        self.ha.set_state(f"binary_sensor.{OWN_PREFIX}display_check", "on" if problems else "off", {
+            "friendly_name": "Display check", "device_class": "problem", "icon": "mdi:thermometer-alert",
+            "units": sorted(problems), "differences_c": problems, "limit_c": DISPLAY_MISMATCH_C})
+        values["_problems"] = problems
+        return values
+
+    def display_loop(self) -> None:
+        camera, displays = display_settings(self.options)
+        tracker, probes, probes_at, shown = DisplayTracker(), {}, -1e9, {}
+        log(f"Displays: reading the {' and '.join(displays)} displays from {camera} every minute")
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                if started - probes_at > 1800:  # which probe sensor belongs to which unit
+                    sensors = self.ha.temperature_sensors(self.ha.get("/states"))
+                    probes, probes_at = {k: probe_for(k, sensors) for k in displays}, started
+                values = self.display_step(camera, displays, tracker, probes, started)
+                for key, d in displays.items():  # log only changes between readable and not
+                    value = values[key]
+                    if shown.get(key) != (value is None):
+                        log(f"Displays: {key} " + ("unavailable (not reading cleanly)" if value is None
+                                                   else f"reads {value:g} °{d['unit']}"))
+                        shown[key] = value is None
+                if bool(values["_problems"]) != shown.get("_check", False):
+                    log("Displays: " + (f"display and probe disagree (°C): {values['_problems']}"
+                                        if values["_problems"] else "displays and probes agree again"))
+                    shown["_check"] = bool(values["_problems"])
+                shown.pop("_error", None)
+            except Exception as exc:  # the camera or Home Assistant restarting: try again next minute
+                if shown.get("_error") != str(exc):
+                    log(f"Displays: {type(exc).__name__}: {exc}")
+                    shown["_error"] = str(exc)
+            self.stop.wait(max(5.0, DISPLAY_EVERY_SECONDS - (time.monotonic() - started)))
+
     def start(self) -> list[threading.Thread]:
         threads = []
         if self.access:
@@ -757,6 +912,12 @@ class Agent:
             threads.append(threading.Thread(target=self.run_loop, args=("Home Assistant", self.home_assistant_step),
                                             daemon=True))
             threads.append(threading.Thread(target=self.camera_loop, daemon=True))
+            if self.options.get("display_reader", True):
+                try:
+                    import PIL  # noqa: F401 - Pillow decodes the camera pictures
+                    threads.append(threading.Thread(target=self.display_loop, daemon=True))
+                except ImportError:
+                    log("Displays: Pillow isn't installed, so the fridge and freezer displays won't be read")
         for t in threads:
             t.start()
         return threads

@@ -23,6 +23,13 @@ office side:
   each Home Assistant temperature sensor with "fridge" or "freezer" in its name. Overnight and weekend
   readings go in one batch when the office opens. This only feeds the PracticeOps display and VFC log:
   the alarms run in Home Assistant itself, around the clock, whether or not this App is running.
+- **Fridge and freezer displays.** Every minute, day and night, it reads the red temperature displays on
+  the two units from the vaccine camera's full picture and sets three entities in Home Assistant:
+  `sensor.practiceops_fridge_display`, `sensor.practiceops_freezer_display` and
+  `binary_sensor.practiceops_display_check` (on when a display and its probe disagree by more than 3 °C
+  for 15 minutes). A display that can't be read cleanly shows as unavailable. This stays in the office
+  and is a cross-check only: the probes remain the record. If the camera is moved, set the display
+  positions in the Configuration tab (or ask for them to be measured again).
 
 Door taps never go through this App. The readers and the console decide those on their own, so doors
 keep working if the Pi, PracticeOps or the internet is down.

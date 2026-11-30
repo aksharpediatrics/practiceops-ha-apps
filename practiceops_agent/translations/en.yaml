@@ -23,3 +23,21 @@ configuration:
   network_url:
     name: UniFi Network address override
     description: Leave empty.
+  display_reader:
+    name: Read the fridge and freezer displays
+    description: On unless turned off. Reads the red temperature displays from the vaccine camera every minute.
+  display_camera:
+    name: Display camera
+    description: Leave empty to use camera.vaccine_clear (the vaccine camera's full-resolution stream).
+  fridge_display_box:
+    name: Fridge display position
+    description: Leave empty. Only if the camera is moved - left,top,right,bottom as fractions of the picture.
+  freezer_display_box:
+    name: Freezer display position
+    description: Leave empty. Only if the camera is moved - left,top,right,bottom as fractions of the picture.
+  fridge_display_unit:
+    name: Fridge display unit
+    description: Leave empty for C (what the fridge controller shows).
+  freezer_display_unit:
+    name: Freezer display unit
+    description: Leave empty for F (what the freezer controller shows).
