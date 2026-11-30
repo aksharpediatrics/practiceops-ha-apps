@@ -101,3 +101,24 @@ def test_a_night_vision_picture_reads_by_brightness():
             pixels[y * w + x] = (230, 230, 230)
     mask = dr.lit_mask(pixels, w, h)
     assert mask[10][26] and not mask[10][5]
+
+
+@pytest.mark.parametrize("brightness", [0.5, 0.7, 0.9, 1.15, 1.3, 1.5])
+@pytest.mark.parametrize("shift", [(0, 0), (-12, 0), (12, 0), (0, -10), (0, 10)])
+def test_the_real_displays_hold_up_to_light_and_small_camera_moves(brightness, shift):
+    """Never a wrong number: each read is right (in practice all of these are) or unknown."""
+    pytest.importorskip("PIL")
+    import io
+
+    from PIL import Image, ImageEnhance
+
+    for name, expected in (("freezer_display.jpg", -9.0), ("fridge_display.jpg", 8.0)):
+        im = ImageEnhance.Brightness(Image.open(FIXTURES / name).convert("RGB")).enhance(brightness)
+        moved = Image.new("RGB", im.size)
+        moved.paste(im, shift)
+        buf = io.BytesIO()
+        moved.save(buf, "JPEG", quality=80)
+        value = dr.read_picture(buf.getvalue(), {"d": (0, 0, 1, 1)})["d"]
+        assert value in (expected, None), (name, brightness, shift, value)  # never a wrong number
+        if brightness <= 1.3:  # heavily over-exposed pictures may come out unknown, which is fine
+            assert value == expected, (name, brightness, shift)

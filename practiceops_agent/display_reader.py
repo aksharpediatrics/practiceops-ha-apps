@@ -19,15 +19,40 @@ DIGITS = {
 # Where each segment's middle is, as (across, down) fractions of an upright digit.
 SEGMENTS = {"a": (0.5, 0.06), "b": (0.88, 0.28), "c": (0.88, 0.72), "d": (0.5, 0.94), "e": (0.12, 0.72),
             "f": (0.12, 0.28), "g": (0.5, 0.5)}
-LIT_SHARE = 0.35       # a segment counts as lit when this share of the pixels around its middle are lit
+LIT_SHARE = 0.35       # a segment counts as lit when this share of the pixels around its middle are lit,
+UNLIT_SHARE = 0.15     # as dark at or below this share; anything between makes the digit unknown
 MIN_DIGIT_PX = 12      # digits shorter than this are too small to read
 
 
+MIN_PEAK_RED = 25      # a box whose reddest pixels are less red than this shows nothing lit
+RED_SHARE = 0.4        # lit: at least this share of the box's peak redness (red minus green/blue)...
+BRIGHT_SHARE = 0.7     # ...and at least this share of its peak red level (leaves out the JPEG halo)
+
+
 def lit_mask(pixels: list[tuple[int, int, int]], width: int, height: int) -> list[list[bool]]:
-    """Which pixels belong to lit segments: strongly red ones, or in a black-and-white picture the bright ones."""
+    """Which pixels belong to lit segments. "Red enough" is judged against the reddest pixels in the box, so a
+    dimmer or brighter picture works the same; LED centres so bright they look white are added when they touch
+    red. In a black-and-white (night vision) picture the brightest pixels count, which is less certain, so
+    those reads mostly come out unknown."""
     colourful = sum(1 for r, g, b in pixels if max(r, g, b) - min(r, g, b) > 40)
-    if colourful > len(pixels) * 0.01:
-        lit = [r > 120 and r - max(g, b) > 50 for r, g, b in pixels]
+    if colourful > len(pixels) * 0.005:
+        reds = [r - max(g, b) for r, g, b in pixels]
+        peak = sorted(reds)[int(len(reds) * 0.995)]
+        if peak < MIN_PEAK_RED:
+            return [[False] * width for _ in range(height)]
+        peak_r = sorted(r for r, _, _ in pixels)[int(len(pixels) * 0.995)]
+        cut, cut_r = max(18, peak * RED_SHARE), max(60, peak_r * BRIGHT_SHARE)
+        lit = [red >= cut and px[0] >= cut_r for red, px in zip(reds, pixels)]
+        bright = [r >= 235 and r >= g and r >= b for r, g, b in pixels]
+        for _ in range(3):  # grow into over-bright LED centres
+            grown = lit[:]
+            for i, b in enumerate(bright):
+                if b and not lit[i]:
+                    x, y = i % width, i // width
+                    if any(lit[j] for j in (i - 1 if x else i, i + 1 if x < width - 1 else i,
+                                            i - width if y else i, i + width if y < height - 1 else i)):
+                        grown[i] = True
+            lit = grown
     else:  # night vision: no colour, so take pixels well above the box's typical brightness
         lum = sorted((r * 3 + g * 6 + b) // 10 for r, g, b in pixels)
         cut = max(140, lum[int(len(lum) * 0.9)])
@@ -149,8 +174,10 @@ def read_digit(mask, box: tuple[int, int, int, int], height: int, slant: float, 
 
     if any(at(u, v) > 0.2 for u, v in HOLES):  # a filled-in shape (a red sleeve, a reflection) is no digit
         return None
-    lit = "".join(seg for seg, (u, v) in SEGMENTS.items() if at(u, v) >= LIT_SHARE)
-    return DIGITS.get(lit)
+    shares = {seg: at(u, v) for seg, (u, v) in SEGMENTS.items()}
+    if any(UNLIT_SHARE < x < LIT_SHARE for x in shares.values()):
+        return None  # a segment half lit: rather unknown than a guess between, say, 9 and 3
+    return DIGITS.get("".join(seg for seg, x in shares.items() if x >= LIT_SHARE))
 
 
 def read_text(mask: list[list[bool]], slant: float = 0.18) -> str | None:
@@ -169,19 +196,26 @@ def read_text(mask: list[list[bool]], slant: float = 0.18) -> str | None:
     shares = [((b[2] - b[0]) - (b[3] - b[1]) * slant) / (b[3] - b[1]) for b in tall]
     full = [x for x in shares if x >= 0.4]  # digits with both sides lit show the display's digit width
     width_share = max(full) if full else DEFAULT_WIDTH
+    top, bottom = min(b[1] for b in tall), max(b[3] for b in tall)
+    last_digit = max(b[2] for b in tall)
     text = ""
     for b in boxes:
         bh, bw = b[3] - b[1], b[2] - b[0]
+        middle = (b[1] + b[3]) / 2
         if bh >= height * 0.75:
             digit = read_digit(mask, b, bh, slant, width_share)
             if digit is None:
                 return None
             text += digit
-        elif bh <= height * 0.3 and bw >= bh * 1.5 and not text:
-            text += "-"  # a minus sign comes before the digits, level with their middle
-        elif bh <= height * 0.3 and bw <= height * 0.3 and text and b[3] >= max(x[3] for x in boxes) - height * 0.2:
+        elif (not text and bh <= height * 0.35 and bw >= bh * 1.1
+              and top + height * 0.3 <= middle <= top + height * 0.7):
+            text += "-"  # a minus sign: before the digits, short and wide, level with their middle
+        elif text and bh <= height * 0.3 and bw <= height * 0.3 and b[3] >= bottom - height * 0.2:
             text += "."  # a decimal point sits on the baseline after a digit
-        # anything else small (the °F / °C mark at the top right) is ignored
+        elif b[0] >= last_digit - height * 0.1 and b[3] <= top + height * 0.6:
+            continue  # what's left of the °F / °C mark, at the top right after the digits
+        else:
+            return None  # something unexplained among the digits (glare, a hand): don't guess
     if not any(c.isdigit() for c in text) or text.endswith(".") or text.count(".") > 1:
         return None
     return text
