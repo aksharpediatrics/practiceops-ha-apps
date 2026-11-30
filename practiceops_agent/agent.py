@@ -55,7 +55,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 DATA = os.environ.get("AGENT_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -340,6 +340,30 @@ class Access:
                 log(f"Access: daily check turned off {turned_off} removed staff member(s) still active in UniFi")
             return {"deactivated": turned_off}
         raise Refused(f"Unknown request {action}")
+
+
+# The only UniFi Network calls PracticeOps may ask for (its dashboard plan): method and path prefix, all reads
+# (the POSTs are report queries). Anything else is refused and reported back, so a compromised or buggy server
+# can't make the agent change or restart anything on the office network.
+NETWORK_ALLOWED = (
+    ("GET", "/proxy/network/api/s/default/stat/"),
+    ("GET", "/proxy/network/api/s/default/rest/networkconf"),
+    ("GET", "/proxy/network/api/s/default/rest/wlanconf"),
+    ("GET", "/proxy/network/v2/api/site/default/clients/"),
+    ("GET", "/proxy/network/v2/api/site/default/wan/enriched-configuration"),
+    ("POST", "/proxy/network/api/s/default/stat/report/"),
+    ("POST", "/proxy/network/api/s/default/stat/rogueap"),
+    ("POST", "/proxy/network/v2/api/site/default/system-log/"),
+)
+
+
+def network_call_allowed(method, path) -> bool:
+    if not isinstance(method, str) or not isinstance(path, str) or not path.startswith("/"):
+        return False
+    bare = path.split("?", 1)[0]
+    if ".." in bare or "//" in bare or "\\" in bare or "%" in bare:
+        return False
+    return any(method.upper() == m and bare.startswith(prefix) for m, prefix in NETWORK_ALLOWED)
 
 
 class Network:
@@ -695,14 +719,19 @@ class Agent:
         if time.monotonic() - self.state.get("_full", -1e9) >= FULL_EVERY_SECONDS:
             self.state["_full"] = time.monotonic()
             plan = self.ops.call("/office-agent/network/plan") or {}
-            results = []
+            results, refused = [], []
             for call in plan.get("calls") or []:
+                if not network_call_allowed(call.get("method"), call.get("path")):
+                    refused.append(f"{call.get('method')} {call.get('path')}"[:300])
+                    log(f"Network: refused {call.get('method')} {call.get('path')} (not on the allow-list)")
+                    continue
                 try:
                     results.append({"key": call["key"], "data": self.network.call(call["method"], call["path"],
                                                                                   call.get("body"))})
                 except Exception as exc:
                     log(f"Network: {call.get('path')} failed: {exc}")
-            self.ops.call("/office-agent/network/collect", {"now_ms": plan.get("now_ms"), "results": results})
+            self.ops.call("/office-agent/network/collect", {"now_ms": plan.get("now_ms"), "results": results,
+                                                            "refused": refused})
             log(f"Network: dashboard updated ({len(results)} of {len(plan.get('calls') or [])} reads)")
         return max(LIVE_EVERY_SECONDS - (time.monotonic() - started), 1)
 

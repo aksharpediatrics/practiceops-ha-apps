@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.0
+
+- Safer network reads: the agent now makes only the UniFi Network calls on its allow-list (the reads behind the
+  PracticeOps network page: device, client, health, Wi-Fi and network settings, reports and the system log).
+  Anything else the server asks for, such as a change or a device restart, is refused, written to the log and
+  reported to PracticeOps, which logs it as a warning.
+
 ## 2.7.0
 
 - Reads the red temperature displays on the vaccine fridge and freezer from the vaccine camera every minute,
