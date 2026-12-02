@@ -1,5 +1,5 @@
 name: PracticeOps Office Agent
-version: "2.8.0"
+version: "2.9.0"
 slug: practiceops_agent
 description: >-
   Carries out PracticeOps UniFi user and card requests within seconds, sends the IT / Network
@@ -21,6 +21,7 @@ schema:
   unifi_network_key: password?
   console_host: str
   ignore_office_hours: bool?
+  temperatures_around_the_clock: bool?
   api_base: url?
   access_url: url?
   network_url: url?

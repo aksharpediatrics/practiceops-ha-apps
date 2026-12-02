@@ -35,7 +35,10 @@ Door taps never go through this App. The readers and the console decide those on
 keep working if the Pi, PracticeOps or the internet is down.
 
 It works in office hours only (Mon–Fri 7:45–5:15, Sat 7:45–12:15) so PracticeOps can sleep at night.
-Requests made at other times wait for the next morning. In PracticeOps, turn on **Watching** for
+Requests made at other times wait for the next morning. If you want PracticeOps to show fridge and freezer
+temperatures overnight and at weekends too, turn on **Send temperatures around the clock** in the
+Configuration tab: only the temperatures and the agent's check-in then run at all hours, and PracticeOps
+expects a reading every 30 minutes day and night (otherwise only while the office is open). In PracticeOps, turn on **Watching** for
 each fridge and freezer (Vaccines → Temperatures) after its first readings arrive.
 
 ## Setup

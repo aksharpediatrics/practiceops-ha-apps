@@ -16,7 +16,10 @@ so the PracticeOps server can sleep at night; outside those hours it just waits.
   * Vaccine fridge and freezer temperatures: every 5 minutes, 5-minute averages of each Home Assistant
     temperature sensor with "fridge" or "freezer" in its name, read from Home Assistant's history. The
     first run of the day also sends everything since the last one (overnight, the weekend). The alarms
-    themselves run in Home Assistant, around the clock; this only feeds the PracticeOps display.
+    themselves run in Home Assistant, around the clock; this only feeds the PracticeOps display. With the
+    temperatures_around_the_clock option (off by default) the temperatures and the check-in keep going day and
+    night and at weekends, while everything else stays in office hours; the check-in tells PracticeOps which
+    mode the agent is in, so its health check expects readings at all hours only then.
   * Home Assistant, read-only: every 5 minutes its version and the state of its devices and sensors,
     each with its device, area, manufacturer and model (no people or places: person, device_tracker and
     zone are never sent; cameras send their state only, never a picture or a link to one).
@@ -55,7 +58,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 DATA = os.environ.get("AGENT_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -606,6 +609,7 @@ class Agent:
         host = options.get("console_host") or "192.168.1.1"
         self.ops = PracticeOps(options.get("api_base") or API_BASE, options["practiceops_token"])
         self.always = bool(options.get("ignore_office_hours"))
+        self.temps_always = bool(options.get("temperatures_around_the_clock"))
         sanitizer = Sanitizer(state["salt"])
         akey, nkey = options.get("unifi_access_key"), options.get("unifi_network_key")
         self.access = Access(options.get("access_url") or f"https://{host}:12445", akey) if akey else None
@@ -617,11 +621,31 @@ class Agent:
     def working(self) -> bool:
         return self.always or in_office_hours()
 
+    def working_for(self, name: str) -> bool:
+        """Only the Temperatures loop (temperatures and the check-in) may run outside office hours, and only with
+        temperatures_around_the_clock on."""
+        return (name == "Temperatures" and self.temps_always) or self.working()
+
+    def temperature_mode(self) -> str:
+        return "around_the_clock" if self.temps_always else "office_hours"
+
+    def check_in(self) -> None:
+        """Tell PracticeOps the agent is alive and which temperature mode it is in. A server too old for this call
+        answers 404; that is logged once and the temperatures still go."""
+        try:
+            self.ops.call("/office-agent/check-in", {"version": VERSION, "temperatures_mode": self.temperature_mode()})
+        except Refused:
+            raise
+        except Exception as exc:
+            if not self.state.get("_check_in_logged"):
+                log(f"Check-in: PracticeOps didn't take it ({exc}); temperatures are still sent")
+                self.state["_check_in_logged"] = True
+
     def wait_for_hours(self, name: str) -> None:
-        if self.working():
+        if self.working_for(name):
             return
         log(f"{name}: outside office hours, waiting")
-        while not self.working() and not self.stop.wait(30):
+        while not self.working_for(name) and not self.stop.wait(30):
             pass
         if not self.stop.is_set():
             log(f"{name}: office hours, working")
@@ -745,7 +769,15 @@ class Agent:
             raise
         except Exception as exc:
             log(f"Home Assistant: couldn't send the snapshot: {exc}")
+        if self.temps_always:
+            return TEMPS_EVERY_SECONDS  # the Temperatures loop sends them, around the clock
+        self.check_in()
         return self.temperatures(states)
+
+    # Temperatures around the clock (option on): the check-in, then the temperatures, day and night.
+    def temperatures_step(self):
+        self.check_in()
+        return self.temperatures(self.ha.get("/states"))
 
     # Temperatures: 5-minute averages since the last send (overnight and weekends included).
     def temperatures(self, states: list):
@@ -940,6 +972,9 @@ class Agent:
         if self.ha:
             threads.append(threading.Thread(target=self.run_loop, args=("Home Assistant", self.home_assistant_step),
                                             daemon=True))
+            if self.temps_always:
+                threads.append(threading.Thread(target=self.run_loop, args=("Temperatures", self.temperatures_step),
+                                                daemon=True))
             threads.append(threading.Thread(target=self.camera_loop, daemon=True))
             if self.options.get("display_reader", True):
                 try:
@@ -989,6 +1024,7 @@ def main() -> int:
         f"{'set' if agent.access else 'missing (user and card requests will wait)'}. UniFi Network key: "
         f"{'set' if agent.network else 'missing (the network dashboard will not update)'}. Home Assistant and temperatures: "
         f"{'on' if agent.ha else 'off (not running inside Home Assistant)'}."
+        + f" Temperatures and check-in: {'around the clock' if agent.temps_always else 'office hours'}."
         + (" Ignoring office hours (testing)." if agent.always else ""))
     threads = agent.start()
     if not threads:

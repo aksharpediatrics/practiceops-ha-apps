@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.9.0
+
+- New option "Send temperatures around the clock" (off unless turned on): the fridge and freezer temperatures
+  and the agent's check-in go to PracticeOps day and night, while everything else (badges, network, cameras,
+  Home Assistant snapshot) stays in office hours. The check-in tells PracticeOps which mode the agent is in, so
+  PracticeOps expects a reading every 30 minutes at all hours only when this is on; otherwise only while the
+  office is open, after the morning catch-up.
+
 ## 2.8.0
 
 - Safer network reads: the agent now makes only the UniFi Network calls on its allow-list (the reads behind the

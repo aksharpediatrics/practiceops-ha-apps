@@ -14,6 +14,9 @@ configuration:
   ignore_office_hours:
     name: Ignore office hours
     description: For testing only. Leave off so PracticeOps can sleep at night.
+  temperatures_around_the_clock:
+    name: Send temperatures around the clock
+    description: Off unless turned on. Sends the fridge and freezer temperatures and the check-in day and night; everything else stays in office hours. PracticeOps then expects a reading every 30 minutes at all hours.
   api_base:
     name: PracticeOps API address
     description: Leave empty.
