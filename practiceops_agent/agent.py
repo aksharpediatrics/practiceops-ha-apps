@@ -896,6 +896,7 @@ class Agent:
             return
         try:
             files: dict = {}
+            unreadable = None
             for entity, column in self.sd_probes(sensors).items():
                 for stretch in list(gaps.get(entity) or []):
                     start, end = (datetime.fromisoformat(t) for t in stretch)
@@ -904,9 +905,15 @@ class Agent:
                     day = start.astimezone(OFFICE).date()
                     if day not in files:
                         text = sd_log.fetch(sd_log.day_url(self.options["sd_log_url"], day))
-                        files[day] = sd_log.parse(text) if text is not None else {}
+                        try:
+                            files[day] = sd_log.parse(text) if text is not None else {}
+                        except Exception as exc:  # a damaged file: only its own day stays empty
+                            files[day], unreadable = None, f"{day}: {type(exc).__name__}: {exc}"
+                    if files[day] is None:
+                        continue
                     if files[day] and column not in files[day]:
-                        raise ValueError(f"no {column} column in the file")
+                        unreadable = f"{day}: no {column} column in the file"
+                        continue
                     # Only the minutes around the stretch, so a day's file isn't walked for every 5 minutes.
                     rows = [p for p in files[day].get(column, []) if start - TEMP_BUCKET < p[0] < end]
                     found = averages(sd_log.as_points(rows), start, end)
@@ -919,6 +926,8 @@ class Agent:
                     log(f"SD card: {len(readings)} missed reading(s) sent for {sensors[entity]['name']}, "
                         f"{start.astimezone(OFFICE):%a %b %d %H:%M} to {end.astimezone(OFFICE):%H:%M}"
                         + ("" if files[day] else " (no file on the card for that day)"))
+            if unreadable:
+                raise ValueError(unreadable)
             self.state.pop("_sd_log_error", None)
         except Exception as exc:  # no card, no answer, a file that can't be read, PracticeOps not answering
             message = f"{type(exc).__name__}: {exc}"

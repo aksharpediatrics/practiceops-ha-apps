@@ -338,3 +338,16 @@ def test_a_damaged_state_never_holds_back_the_temperatures(make):
     a.state["sd_gaps"] = {FRIDGE: [["nonsense"]]}
     run(a)
     assert a.state["temps_until"] == "2026-11-03T15:00:00+00:00" and "sd_gaps" not in a.state
+
+
+def test_a_damaged_day_file_only_leaves_its_own_day_empty(make, monkeypatch):
+    make.card(file())
+    a = make({"sd_log_url": URL})
+    bad = [gap(0) - timedelta(days=1), gap(10) - timedelta(days=1)]
+    a.state["sd_gaps"] = {FRIDGE: [[t.isoformat() for t in bad]]}
+    monkeypatch.setattr(sd_log, "fetch", lambda url, timeout=30: "" if "2026-11-02" in url else file())
+    run(a)
+    assert len(a.ops.batches) == 2 and a.ops.batches[1][0]["at"].startswith("2026-11-03")
+    assert a.state["sd_gaps"][FRIDGE] == [[t.isoformat() for t in bad]]  # kept, and the reason is logged once
+    run(a)
+    assert sum("2026-11-02" in line for line in a.lines) == 1
