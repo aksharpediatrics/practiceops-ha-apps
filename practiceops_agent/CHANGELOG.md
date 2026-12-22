@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.10.0
+
+- New option "Temperature monitor SD card address" (blank, so off, unless filled in). With an address, 5-minute
+  stretches Home Assistant has no fridge or freezer reading for are read from the monitor's SD card and sent to
+  PracticeOps afterwards, in office hours, once Home Assistant reads that probe again. Only empty stretches are
+  filled; a stretch the card has no readings for either stays empty. If the card or the monitor can't be read,
+  that is logged once, tried again later, and nothing else changes. Turn it on only after PracticeOps itself has
+  the update for late temperature readings.
+
 ## 2.9.0
 
 - New option "Send temperatures around the clock" (off unless turned on): the fridge and freezer temperatures

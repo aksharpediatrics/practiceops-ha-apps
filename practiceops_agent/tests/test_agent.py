@@ -161,10 +161,14 @@ def _bare_agent(options: dict):
     return a
 
 
-def test_version_is_2_9_0():
-    assert agent.VERSION == "2.9.0"
+def test_version_is_2_10_0():
+    assert agent.VERSION == "2.10.0"
     text = (Path(agent.__file__).parent / "config.yaml").read_text(encoding="utf-8")
-    assert 'version: "2.9.0"' in text and "temperatures_around_the_clock: bool?" in text
+    assert 'version: "2.10.0"' in text and "temperatures_around_the_clock: bool?" in text
+    options, schema = text.split("schema:")
+    assert "sd_log_url: url?" in schema and "sd_log_url" not in options  # blank unless the office fills it in
+    dockerfile = (Path(agent.__file__).parent / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY agent.py display_reader.py sd_log.py /" in dockerfile
 
 
 def test_around_the_clock_is_off_by_default_and_reported_in_the_check_in():

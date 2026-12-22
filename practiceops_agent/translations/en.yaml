@@ -26,6 +26,9 @@ configuration:
   network_url:
     name: UniFi Network address override
     description: Leave empty.
+  sd_log_url:
+    name: Temperature monitor SD card address
+    description: Leave empty to turn this off. The address of the temperature monitor on the office network. When it is set, 5-minute temperature readings Home Assistant missed are filled in from the monitor's SD card.
   display_reader:
     name: Read the fridge and freezer displays
     description: On unless turned off. Reads the red temperature displays from the vaccine camera every minute.

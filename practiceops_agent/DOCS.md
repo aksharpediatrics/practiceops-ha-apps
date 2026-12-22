@@ -23,6 +23,14 @@ office side:
   each Home Assistant temperature sensor with "fridge" or "freezer" in its name. Overnight and weekend
   readings go in one batch when the office opens. This only feeds the PracticeOps display and VFC log:
   the alarms run in Home Assistant itself, around the clock, whether or not this App is running.
+- **Missed temperature readings (off by default).** If you enter the temperature monitor's address under
+  **Temperature monitor SD card address** (Configuration tab), 5-minute stretches that Home Assistant has no
+  reading for are read from the monitor's SD card and sent to PracticeOps later, in office hours. It must be
+  an address on the office network (a private IP address or a `.local` name) with nothing after it. Only gaps
+  noticed while the option is on are filled, up to 7 days back. Readings already sent are never changed, and
+  filled readings never raise an alarm or an excursion. Leave it empty and nothing changes. If Home
+  Assistant itself was off, its history can show the last value for that time instead of a gap; that is not
+  corrected.
 - **Fridge and freezer displays.** Every minute, day and night, it reads the red temperature displays on
   the two units from the vaccine camera's full picture and sets three entities in Home Assistant:
   `sensor.practiceops_fridge_display`, `sensor.practiceops_freezer_display` and

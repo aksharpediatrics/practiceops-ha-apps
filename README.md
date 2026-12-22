@@ -23,7 +23,8 @@ backup record on the card: a CSV line every minute, one file per day (`/YYYY/MM/
 `http://vaccine-temps.local/sdlog`. The clock keeps those times right through Wi-Fi and power outages.
 The device file loads both from a fixed tag (`sd-logger-1.0.0`; the probes alone were `sht1x-1.0.0`), so
 later changes here never reach the device by surprise. Alarms run in Home Assistant, not in PracticeOps,
-and the card is a backup record, not the certified VFC data logger.
+and the card is a backup record, not the certified VFC data logger. The Office Agent can fill gaps in the
+PracticeOps temperature log from the card (option `sd_log_url`, blank = off).
 
 ## Development
 

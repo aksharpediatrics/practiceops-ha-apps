@@ -20,6 +20,9 @@ so the PracticeOps server can sleep at night; outside those hours it just waits.
     temperatures_around_the_clock option (off by default) the temperatures and the check-in keep going day and
     night and at weekends, while everything else stays in office hours; the check-in tells PracticeOps which
     mode the agent is in, so its health check expects readings at all hours only then.
+  * Gaps in those temperatures, only when an SD card address is set (blank by default): 5-minute stretches
+    Home Assistant has no reading for are read from the temperature monitor's SD card (sd_log.py) and sent
+    afterwards, in office hours. Nothing depends on the card: if it can't be read, the stretch stays empty.
   * Home Assistant, read-only: every 5 minutes its version and the state of its devices and sensors,
     each with its device, area, manufacturer and model (no people or places: person, device_tracker and
     zone are never sent; cameras send their state only, never a picture or a link to one).
@@ -58,7 +61,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-VERSION = "2.9.0"
+import sd_log
+
+VERSION = "2.10.0"
 DATA = os.environ.get("AGENT_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -86,6 +91,7 @@ TEMP_BUCKET = timedelta(minutes=5)
 TEMPS_FIRST_RUN = timedelta(hours=6)  # on the very first run, send this much history
 TEMPS_MAX_GAP = timedelta(days=7)     # never more than this (Home Assistant keeps 10 days)
 TEMP_WORDS = ("fridge", "freezer", "refrigerator")
+SD_COLUMNS = {"fridge": "fridge_c", "freezer": "freezer_c"}  # unit -> its column in the SD card's files
 # What the Home Assistant page in PracticeOps shows; anything else (people, places, cameras) stays here.
 SNAPSHOT_DOMAINS = ("sensor", "binary_sensor", "switch", "light", "climate", "cover", "lock", "fan", "update",
                     "automation", "input_boolean", "alarm_control_panel", "siren", "humidifier", "water_heater",
@@ -557,6 +563,27 @@ def display_settings(options: dict) -> tuple[str, dict]:
     return (options.get("display_camera") or DISPLAY_CAMERA), displays
 
 
+def empty_stretches(start: datetime, end: datetime, found: list[tuple[datetime, float]]) -> list[list[datetime]]:
+    """The 5-minute buckets between start and end that averages() returned nothing for, joined into [start, end)
+    stretches that each lie within one practice day (one file on the SD card)."""
+    have = {at - TEMP_BUCKET / 2 for at, _ in found}
+    out: list[list[datetime]] = []
+    bucket = start
+    while bucket < end:
+        if bucket not in have:
+            if out and joins(out[-1], bucket):
+                out[-1][1] = bucket + TEMP_BUCKET
+            else:
+                out.append([bucket, bucket + TEMP_BUCKET])
+        bucket += TEMP_BUCKET
+    return out
+
+
+def joins(stretch: list[datetime], start: datetime) -> bool:
+    """`start` continues the stretch, on the same practice day."""
+    return stretch[1] == start and stretch[0].astimezone(OFFICE).date() == start.astimezone(OFFICE).date()
+
+
 def to_c(value: float, unit: str) -> float:
     return (value - 32) * 5 / 9 if unit == "F" else value
 
@@ -797,7 +824,8 @@ class Agent:
         if start >= end:
             return TEMPS_EVERY_SECONDS
         readings = []
-        for entity, points in self.ha.history(sorted(sensors), start, end).items():
+        history = self.ha.history(sorted(sensors), start, end)
+        for entity, points in history.items():
             info = sensors.get(entity)
             if info:
                 readings += [{"source_key": entity, "value": v, "unit": info["unit"], "name": info["name"],
@@ -805,11 +833,98 @@ class Agent:
         for i in range(0, len(readings), 500):
             self.ops.call("/stock/temperatures/ingest", {"readings": readings[i:i + 500]})
         self.state["temps_until"] = end.isoformat()
+        try:
+            latest_good = self.note_gaps(sensors, history, start, end)
+        except Exception as exc:  # never holds back the temperatures
+            log(f"SD card: couldn't note the missed readings ({type(exc).__name__}: {exc})")
+            self.state.pop("sd_gaps", None)
+            latest_good = {}
         save_state(self.state)
         if end - start > TEMP_BUCKET * 2:
             log(f"Temperatures: sent {len(readings)} readings for {len(sensors)} sensor(s) since "
                 f"{start.astimezone(OFFICE):%a %H:%M}")
+        self.fill_gaps(sensors, latest_good)
         return TEMPS_EVERY_SECONDS
+
+    # Gaps in the temperatures, from the monitor's SD card (only when sd_log_url is set).
+    def sd_probes(self, sensors: dict) -> dict[str, str]:
+        """{probe sensor: SD card column}. A unit with two matching sensors is left out: the card's column belongs
+        to one of them, and guessing could fill one fridge's log with another's temperatures."""
+        out = {}
+        for key, column in SD_COLUMNS.items():
+            entity = probe_for(key, sensors)
+            if entity is None:
+                continue
+            if probe_for(key, {e: i for e, i in sensors.items() if e != entity}):
+                if self.state.get(f"_sd_two_{key}") is None:
+                    log(f"SD card: more than one {key} temperature sensor in Home Assistant, so {key} gaps stay empty")
+                    self.state[f"_sd_two_{key}"] = True
+                continue
+            out[entity] = column
+        return out
+
+    def note_gaps(self, sensors: dict, history: dict, start: datetime, end: datetime) -> dict[str, datetime]:
+        """Remember the stretches Home Assistant had no reading for (state "sd_gaps"). Returns each probe's latest
+        5 minutes with a good reading. Does nothing without an SD card address."""
+        if not self.options.get("sd_log_url"):
+            self.state.pop("sd_gaps", None)
+            return {}
+        oldest, latest_good, gaps = end - TEMPS_MAX_GAP, {}, {}
+        known = self.state.get("sd_gaps") if isinstance(self.state.get("sd_gaps"), dict) else {}
+        for entity in self.sd_probes(sensors):
+            found = averages(history.get(entity) or [], start, end)
+            if found:
+                latest_good[entity] = found[-1][0] - TEMP_BUCKET / 2
+            stretches = [[datetime.fromisoformat(a), datetime.fromisoformat(b)] for a, b in known.get(entity) or []]
+            for a, b in empty_stretches(start, end, found):
+                if stretches and joins(stretches[-1], a):
+                    stretches[-1][1] = b
+                else:
+                    stretches.append([a, b])
+            stretches = [[max(a, oldest), b] for a, b in stretches if b > oldest]
+            if stretches:
+                gaps[entity] = [[a.isoformat(), b.isoformat()] for a, b in stretches]
+        self.state["sd_gaps"] = gaps
+        return latest_good
+
+    def fill_gaps(self, sensors: dict, latest_good: dict[str, datetime]) -> None:
+        """Send what the SD card has for the remembered stretches, once Home Assistant reads that probe again. In
+        office hours only, after the regular temperatures. A failure is logged once and tried again next time; it
+        never holds back or changes the temperatures themselves."""
+        gaps = self.state.get("sd_gaps")
+        if not self.options.get("sd_log_url") or not gaps or not latest_good or not self.working():
+            return
+        try:
+            files: dict = {}
+            for entity, column in self.sd_probes(sensors).items():
+                for stretch in list(gaps.get(entity) or []):
+                    start, end = (datetime.fromisoformat(t) for t in stretch)
+                    if entity not in latest_good or end > latest_good[entity]:
+                        continue  # still going on
+                    day = start.astimezone(OFFICE).date()
+                    if day not in files:
+                        text = sd_log.fetch(sd_log.day_url(self.options["sd_log_url"], day))
+                        files[day] = sd_log.parse(text) if text is not None else {}
+                    if files[day] and column not in files[day]:
+                        raise ValueError(f"no {column} column in the file")
+                    # Only the minutes around the stretch, so a day's file isn't walked for every 5 minutes.
+                    rows = [p for p in files[day].get(column, []) if start - TEMP_BUCKET < p[0] < end]
+                    found = averages(sd_log.as_points(rows), start, end)
+                    readings = [{"source_key": entity, "value": v, "unit": "C", "name": sensors[entity]["name"],
+                                 "at": at.isoformat()} for at, v in found]
+                    for i in range(0, len(readings), 500):
+                        self.ops.call("/stock/temperatures/ingest", {"readings": readings[i:i + 500]})
+                    gaps[entity].remove(stretch)
+                    save_state(self.state)
+                    log(f"SD card: {len(readings)} missed reading(s) sent for {sensors[entity]['name']}, "
+                        f"{start.astimezone(OFFICE):%a %b %d %H:%M} to {end.astimezone(OFFICE):%H:%M}"
+                        + ("" if files[day] else " (no file on the card for that day)"))
+            self.state.pop("_sd_log_error", None)
+        except Exception as exc:  # no card, no answer, a file that can't be read, PracticeOps not answering
+            message = f"{type(exc).__name__}: {exc}"
+            if self.state.get("_sd_log_error") != message:
+                log(f"SD card: couldn't fill the missed readings, trying again later ({message})")
+                self.state["_sd_log_error"] = message
 
     # Cameras: a picture every 30 seconds in office hours, and one on each motion / ring / sound.
     def camera_loop(self) -> None:
@@ -1000,8 +1115,9 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    """Only what must survive a restart: the MAC salt and how far temperatures have been sent."""
-    keep = {k: state[k] for k in ("salt", "temps_until") if k in state}
+    """Only what must survive a restart: the MAC salt, how far temperatures have been sent, and the stretches still
+    to be filled from the SD card (only when that is on)."""
+    keep = {k: state[k] for k in ("salt", "temps_until", "sd_gaps") if k in state}
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(keep, f)
