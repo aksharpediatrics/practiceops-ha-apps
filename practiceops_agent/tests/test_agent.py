@@ -151,3 +151,80 @@ def test_door_log_says_which_key_permission_is_missing():
         raise AssertionError("expected Refused")
     except agent.Refused as exc:
         assert "View System Logs" in str(exc)
+
+
+def _bare_agent(options: dict):
+    a = agent.Agent.__new__(agent.Agent)
+    a.options, a.state = options, {"salt": "x"}
+    a.always = bool(options.get("ignore_office_hours"))
+    a.temps_always = bool(options.get("temperatures_around_the_clock"))
+    return a
+
+
+def test_version_is_2_10_0():
+    assert agent.VERSION == "2.10.0"
+    text = (Path(agent.__file__).parent / "config.yaml").read_text(encoding="utf-8")
+    assert 'version: "2.10.0"' in text and "temperatures_around_the_clock: bool?" in text
+    options, schema = text.split("schema:")
+    assert "sd_log_url: url?" in schema and "sd_log_url" not in options  # blank unless the office fills it in
+    dockerfile = (Path(agent.__file__).parent / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY agent.py display_reader.py sd_log.py /" in dockerfile
+
+
+def test_around_the_clock_is_off_by_default_and_reported_in_the_check_in():
+    sent = []
+
+    class Ops:
+        def call(self, path, body=None, timeout=120):
+            sent.append((path, body))
+            return {}
+
+    a = _bare_agent({})
+    a.ops = Ops()
+    assert a.temperature_mode() == "office_hours"
+    a.check_in()
+    assert sent == [("/office-agent/check-in", {"version": agent.VERSION, "temperatures_mode": "office_hours"})]
+    b = _bare_agent({"temperatures_around_the_clock": True})
+    b.ops = Ops()
+    b.check_in()
+    assert sent[-1][1]["temperatures_mode"] == "around_the_clock"
+
+
+def test_around_the_clock_sends_temperatures_outside_office_hours_and_nothing_else(monkeypatch):
+    monkeypatch.setattr(agent, "in_office_hours", lambda now=None: False)
+    off = _bare_agent({})
+    on = _bare_agent({"temperatures_around_the_clock": True})
+    assert not off.working() and not off.working_for("Temperatures")
+    assert on.working_for("Temperatures")           # temperatures and the check-in keep going
+    assert not on.working() and not on.working_for("Access") and not on.working_for("Home Assistant")
+
+
+def test_with_around_the_clock_the_home_assistant_step_leaves_temperatures_to_their_own_loop():
+    calls = []
+
+    class HA:
+        def get(self, path):
+            return [] if path == "/states" else {}
+
+        def devices(self):
+            return {}
+
+    class Ops:
+        def call(self, path, body=None, timeout=120):
+            calls.append(path)
+            return {}
+
+    a = _bare_agent({"temperatures_around_the_clock": True})
+    a.ha, a.ops = HA(), Ops()
+    a.temperatures = lambda states: calls.append("temperatures") or agent.TEMPS_EVERY_SECONDS
+    a.home_assistant_step()
+    assert "temperatures" not in calls and "/office-agent/check-in" not in calls
+    calls.clear()
+    assert a.temperatures_step() == agent.TEMPS_EVERY_SECONDS
+    assert calls == ["/office-agent/check-in", "temperatures"]
+    b = _bare_agent({})
+    b.ha, b.ops = HA(), Ops()
+    b.temperatures = lambda states: calls.append("temperatures") or agent.TEMPS_EVERY_SECONDS
+    calls.clear()
+    b.home_assistant_step()
+    assert calls[-2:] == ["/office-agent/check-in", "temperatures"]

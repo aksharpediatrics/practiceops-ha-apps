@@ -1,10 +1,10 @@
 name: PracticeOps Office Agent
-version: "2.6.0"
+version: "2.10.0"
 slug: practiceops_agent
 description: >-
   Carries out PracticeOps UniFi user and card requests within seconds, sends the IT / Network
-  dashboard, the vaccine fridge and freezer temperatures and a read-only view of Home Assistant.
-  Office hours only.
+  dashboard, the vaccine fridge and freezer temperatures and a read-only view of Home Assistant,
+  and reads the fridge and freezer displays from the vaccine camera into Home Assistant.
 url: https://github.com/aksharpediatrics/practiceops-ha-apps
 homeassistant_api: true
 arch:
@@ -21,6 +21,14 @@ schema:
   unifi_network_key: password?
   console_host: str
   ignore_office_hours: bool?
+  temperatures_around_the_clock: bool?
   api_base: url?
   access_url: url?
   network_url: url?
+  sd_log_url: url?
+  display_reader: bool?
+  display_camera: str?
+  fridge_display_box: str?
+  freezer_display_box: str?
+  fridge_display_unit: list(C|F)?
+  freezer_display_unit: list(C|F)?

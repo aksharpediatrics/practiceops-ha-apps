@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest
+      - run: pip install pytest pillow==11.3.0
       - run: python -m pytest practiceops_agent/tests -q
 
   lint:
@@ -40,7 +40,7 @@ jobs:
       - name: Starts, knows office hours, refuses to run without a token
         run: |
           docker run --rm --platform ${{ matrix.platform }} -w / agent:test \
-            python -c "import agent; print(agent.VERSION, agent.in_office_hours())"
+            python -c "import agent, display_reader, sd_log, PIL; print(agent.VERSION, agent.in_office_hours(), PIL.__version__)"
           mkdir -p data && echo '{"practiceops_token": ""}' > data/options.json
           if docker run --rm --platform ${{ matrix.platform }} -v "$PWD/data:/data" agent:test > out.txt; then
             echo "should have stopped without a token"; exit 1

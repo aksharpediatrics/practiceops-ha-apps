@@ -23,12 +23,30 @@ office side:
   each Home Assistant temperature sensor with "fridge" or "freezer" in its name. Overnight and weekend
   readings go in one batch when the office opens. This only feeds the PracticeOps display and VFC log:
   the alarms run in Home Assistant itself, around the clock, whether or not this App is running.
+- **Missed temperature readings (off by default).** If you enter the temperature monitor's address under
+  **Temperature monitor SD card address** (Configuration tab), 5-minute stretches that Home Assistant has no
+  reading for are read from the monitor's SD card and sent to PracticeOps later, in office hours. It must be
+  an address on the office network (a private IP address or a `.local` name) with nothing after it. Only gaps
+  noticed while the option is on are filled, up to 7 days back. Readings already sent are never changed, and
+  filled readings never raise an alarm or an excursion. Leave it empty and nothing changes. If Home
+  Assistant itself was off, its history can show the last value for that time instead of a gap; that is not
+  corrected.
+- **Fridge and freezer displays.** Every minute, day and night, it reads the red temperature displays on
+  the two units from the vaccine camera's full picture and sets three entities in Home Assistant:
+  `sensor.practiceops_fridge_display`, `sensor.practiceops_freezer_display` and
+  `binary_sensor.practiceops_display_check` (on when a display and its probe disagree by more than 3 °C
+  for 15 minutes). A display that can't be read cleanly shows as unavailable. This stays in the office
+  and is a cross-check only: the probes remain the record. If the camera is moved, set the display
+  positions in the Configuration tab (or ask for them to be measured again).
 
 Door taps never go through this App. The readers and the console decide those on their own, so doors
 keep working if the Pi, PracticeOps or the internet is down.
 
 It works in office hours only (Mon–Fri 7:45–5:15, Sat 7:45–12:15) so PracticeOps can sleep at night.
-Requests made at other times wait for the next morning. In PracticeOps, turn on **Watching** for
+Requests made at other times wait for the next morning. If you want PracticeOps to show fridge and freezer
+temperatures overnight and at weekends too, turn on **Send temperatures around the clock** in the
+Configuration tab: only the temperatures and the agent's check-in then run at all hours, and PracticeOps
+expects a reading every 30 minutes day and night (otherwise only while the office is open). In PracticeOps, turn on **Watching** for
 each fridge and freezer (Vaccines → Temperatures) after its first readings arrive.
 
 ## Setup

@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.10.0
+
+- New option "Temperature monitor SD card address" (blank, so off, unless filled in). With an address, 5-minute
+  stretches Home Assistant has no fridge or freezer reading for are read from the monitor's SD card and sent to
+  PracticeOps afterwards, in office hours, once Home Assistant reads that probe again. Only empty stretches are
+  filled; a stretch the card has no readings for either stays empty. If the card or the monitor can't be read,
+  that is logged once, tried again later, and nothing else changes. Turn it on only after PracticeOps itself has
+  the update for late temperature readings.
+
+## 2.9.0
+
+- New option "Send temperatures around the clock" (off unless turned on): the fridge and freezer temperatures
+  and the agent's check-in go to PracticeOps day and night, while everything else (badges, network, cameras,
+  Home Assistant snapshot) stays in office hours. The check-in tells PracticeOps which mode the agent is in, so
+  PracticeOps expects a reading every 30 minutes at all hours only when this is on; otherwise only while the
+  office is open, after the morning catch-up.
+
+## 2.8.0
+
+- Safer network reads: the agent now makes only the UniFi Network calls on its allow-list (the reads behind the
+  PracticeOps network page: device, client, health, Wi-Fi and network settings, reports and the system log).
+  Anything else the server asks for, such as a change or a device restart, is refused, written to the log and
+  reported to PracticeOps, which logs it as a warning.
+
+## 2.7.0
+
+- Reads the red temperature displays on the vaccine fridge and freezer from the vaccine camera every minute,
+  day and night, all inside the office. Home Assistant gets "Fridge display temperature" and "Freezer display
+  temperature", plus "Display check", which turns on when a display and its probe disagree by more than 3 °C
+  for 15 minutes. A display that can't be read cleanly (someone in front of it, glare) shows as unavailable
+  rather than a guess. These sensors are not sent to PracticeOps.
+
 ## 2.6.0
 
 - Badge taps for PracticeOps timekeeping: the agent reads the UniFi Access door log every minute in office

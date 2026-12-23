@@ -16,7 +16,13 @@ so the PracticeOps server can sleep at night; outside those hours it just waits.
   * Vaccine fridge and freezer temperatures: every 5 minutes, 5-minute averages of each Home Assistant
     temperature sensor with "fridge" or "freezer" in its name, read from Home Assistant's history. The
     first run of the day also sends everything since the last one (overnight, the weekend). The alarms
-    themselves run in Home Assistant, around the clock; this only feeds the PracticeOps display.
+    themselves run in Home Assistant, around the clock; this only feeds the PracticeOps display. With the
+    temperatures_around_the_clock option (off by default) the temperatures and the check-in keep going day and
+    night and at weekends, while everything else stays in office hours; the check-in tells PracticeOps which
+    mode the agent is in, so its health check expects readings at all hours only then.
+  * Gaps in those temperatures, only when an SD card address is set (blank by default): 5-minute stretches
+    Home Assistant has no reading for are read from the temperature monitor's SD card (sd_log.py) and sent
+    afterwards, in office hours. Nothing depends on the card: if it can't be read, the stretch stays empty.
   * Home Assistant, read-only: every 5 minutes its version and the state of its devices and sensors,
     each with its device, area, manufacturer and model (no people or places: person, device_tracker and
     zone are never sent; cameras send their state only, never a picture or a link to one).
@@ -24,6 +30,10 @@ so the PracticeOps server can sleep at night; outside those hours it just waits.
     and a picture whenever a camera's motion, doorbell or sound sensor goes off (checked every 5 seconds,
     at most one a minute per camera). Events outside office hours are kept on the Pi (up to 300) and
     sent when the office opens.
+  * Fridge and freezer displays, around the clock and only inside the office: every minute the vaccine camera's
+    full picture is read for the red temperature displays on the two units (display_reader.py), and Home
+    Assistant gets "Fridge display temperature", "Freezer display temperature" and "Display check" (on when a
+    display and its probe disagree by more than 3 °C for 15 minutes). Nothing about this leaves the office.
 
 Door taps never come through here; the UniFi readers and console decide those on their own.
 
@@ -31,7 +41,7 @@ Before anything leaves the office, every "x_" field (UniFi's passphrases and key
 MAC address is replaced with a stable token. Card tokens never leave the office; only a card's printed
 ID does. Keys come from the App's Configuration tab (/data/options.json) and are never logged.
 
-Standard library only, so there is nothing to install or update but Python itself.
+Standard library only, except Pillow for decoding camera pictures for the display reader.
 """
 from __future__ import annotations
 
@@ -51,7 +61,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-VERSION = "2.6.0"
+import sd_log
+
+VERSION = "2.10.0"
 DATA = os.environ.get("AGENT_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -79,6 +91,7 @@ TEMP_BUCKET = timedelta(minutes=5)
 TEMPS_FIRST_RUN = timedelta(hours=6)  # on the very first run, send this much history
 TEMPS_MAX_GAP = timedelta(days=7)     # never more than this (Home Assistant keeps 10 days)
 TEMP_WORDS = ("fridge", "freezer", "refrigerator")
+SD_COLUMNS = {"fridge": "fridge_c", "freezer": "freezer_c"}  # unit -> its column in the SD card's files
 # What the Home Assistant page in PracticeOps shows; anything else (people, places, cameras) stays here.
 SNAPSHOT_DOMAINS = ("sensor", "binary_sensor", "switch", "light", "climate", "cover", "lock", "fan", "update",
                     "automation", "input_boolean", "alarm_control_panel", "siren", "humidifier", "water_heater",
@@ -94,6 +107,18 @@ EVENT_COOLDOWN_SECONDS = 60   # at most one event picture a minute per camera
 CAMERA_WIDTH = 640
 QUEUE_MAX = 300               # event pictures kept on the Pi while the office is closed
 QUEUE_DIR = os.path.join(DATA, "camera_queue")
+DISPLAY_EVERY_SECONDS = 60    # the fridge and freezer displays are read this often, day and night
+DISPLAY_STALE_SECONDS = 600   # a display that hasn't read cleanly for this long shows as unavailable
+DISPLAY_MISMATCH_C = 3.0      # display and probe further apart than this...
+DISPLAY_MISMATCH_SECONDS = 900  # ...for this long turns Display check on
+DISPLAY_CAMERA = "camera.vaccine_clear"  # the vaccine camera's full-resolution stream
+# Where each display sits in that camera's picture: (left, top, right, bottom) as fractions of the width and
+# height, and the unit the controller shows. Measured from the camera's 3840 x 2160 picture on 2026-11-29.
+DISPLAYS = {
+    "fridge": {"name": "Fridge display temperature", "box": (0.6021, 0.7338, 0.6729, 0.7963), "unit": "C"},
+    "freezer": {"name": "Freezer display temperature", "box": (0.6094, 0.1898, 0.6802, 0.2546), "unit": "F"},
+}
+OWN_PREFIX = "practiceops_"   # entities this App creates in Home Assistant (never sent as probe temperatures)
 # Each entity's device, area, manufacturer and model (the REST API's states don't carry them).
 DEVICES_TEMPLATE = (
     "[{% for s in states if s.domain in " + repr(list(SNAPSHOT_DOMAINS)) + " %}"
@@ -326,6 +351,30 @@ class Access:
         raise Refused(f"Unknown request {action}")
 
 
+# The only UniFi Network calls PracticeOps may ask for (its dashboard plan): method and path prefix, all reads
+# (the POSTs are report queries). Anything else is refused and reported back, so a compromised or buggy server
+# can't make the agent change or restart anything on the office network.
+NETWORK_ALLOWED = (
+    ("GET", "/proxy/network/api/s/default/stat/"),
+    ("GET", "/proxy/network/api/s/default/rest/networkconf"),
+    ("GET", "/proxy/network/api/s/default/rest/wlanconf"),
+    ("GET", "/proxy/network/v2/api/site/default/clients/"),
+    ("GET", "/proxy/network/v2/api/site/default/wan/enriched-configuration"),
+    ("POST", "/proxy/network/api/s/default/stat/report/"),
+    ("POST", "/proxy/network/api/s/default/stat/rogueap"),
+    ("POST", "/proxy/network/v2/api/site/default/system-log/"),
+)
+
+
+def network_call_allowed(method, path) -> bool:
+    if not isinstance(method, str) or not isinstance(path, str) or not path.startswith("/"):
+        return False
+    bare = path.split("?", 1)[0]
+    if ".." in bare or "//" in bare or "\\" in bare or "%" in bare:
+        return False
+    return any(method.upper() == m and bare.startswith(prefix) for m, prefix in NETWORK_ALLOWED)
+
+
 class Network:
     def __init__(self, base: str, key: str, sanitizer: Sanitizer):
         self.base, self.key, self.sanitizer = base.rstrip("/"), key, sanitizer
@@ -359,9 +408,10 @@ class HomeAssistant:
             return {}
         return {row[0]: row[1:] for row in out if isinstance(row, list) and len(row) == 5}
 
-    def picture(self, entity_id: str) -> bytes | None:
-        """The camera's current picture, made 640 pixels wide by Home Assistant (None if it has none)."""
-        req = urllib.request.Request(f"{HA_API}/camera_proxy/{entity_id}?width={CAMERA_WIDTH}",
+    def picture(self, entity_id: str, width: int | None = CAMERA_WIDTH) -> bytes | None:
+        """The camera's current picture, made `width` pixels wide by Home Assistant (None: full size), or None."""
+        query = f"?width={width}" if width else ""
+        req = urllib.request.Request(f"{HA_API}/camera_proxy/{entity_id}{query}",
                                      headers={"Authorization": f"Bearer {self.token}"})
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
@@ -370,6 +420,14 @@ class HomeAssistant:
             return None
         return data if kind.startswith("image/jpeg") and data else None
 
+    def set_state(self, entity_id: str, state, attributes: dict) -> None:
+        """Creates or updates an entity of this App's own (kept until Home Assistant restarts; set again each
+        minute)."""
+        status, _ = _http("POST", f"{HA_API}/states/{entity_id}", {"Authorization": f"Bearer {self.token}"},
+                          {"state": str(state), "attributes": attributes}, timeout=20)
+        if status >= 400:
+            raise RuntimeError(f"Home Assistant answered {status} for {entity_id}")
+
     def temperature_sensors(self, states: list) -> dict[str, dict]:
         """entity_id -> {name, unit} for each temperature sensor with fridge or freezer in its name."""
         out = {}
@@ -377,6 +435,7 @@ class HomeAssistant:
             entity, attrs = s.get("entity_id") or "", s.get("attributes") or {}
             name = str(attrs.get("friendly_name") or entity)
             if (entity.startswith("sensor.") and attrs.get("device_class") == "temperature"
+                    and not entity.startswith("sensor." + OWN_PREFIX)
                     and any(w in (entity + " " + name).lower() for w in TEMP_WORDS)):
                 unit = "F" if "F" in str(attrs.get("unit_of_measurement") or "") else "C"
                 out[entity] = {"name": name[:120], "unit": unit}
@@ -479,6 +538,96 @@ def averages(points: list, start: datetime, end: datetime) -> list[tuple[datetim
     return out
 
 
+# ------------------------------------------------------------------ fridge and freezer displays
+
+def parse_box(text) -> tuple[float, float, float, float] | None:
+    """"left,top,right,bottom" as fractions of the picture (from the Configuration tab), or None if it's not."""
+    try:
+        box = tuple(float(v) for v in str(text).split(","))
+    except ValueError:
+        return None
+    if len(box) != 4 or not all(0 <= v <= 1 for v in box) or box[0] >= box[2] or box[1] >= box[3]:
+        return None
+    return box
+
+
+def display_settings(options: dict) -> tuple[str, dict]:
+    """The camera and the displays to read, with any boxes or units changed in the Configuration tab."""
+    displays = {k: dict(v) for k, v in DISPLAYS.items()}
+    for key, d in displays.items():
+        box = parse_box(options.get(f"{key}_display_box") or "")
+        if box:
+            d["box"] = box
+        if options.get(f"{key}_display_unit") in ("C", "F"):
+            d["unit"] = options[f"{key}_display_unit"]
+    return (options.get("display_camera") or DISPLAY_CAMERA), displays
+
+
+def empty_stretches(start: datetime, end: datetime, found: list[tuple[datetime, float]]) -> list[list[datetime]]:
+    """The 5-minute buckets between start and end that averages() returned nothing for, joined into [start, end)
+    stretches that each lie within one practice day (one file on the SD card)."""
+    have = {at - TEMP_BUCKET / 2 for at, _ in found}
+    out: list[list[datetime]] = []
+    bucket = start
+    while bucket < end:
+        if bucket not in have:
+            if out and joins(out[-1], bucket):
+                out[-1][1] = bucket + TEMP_BUCKET
+            else:
+                out.append([bucket, bucket + TEMP_BUCKET])
+        bucket += TEMP_BUCKET
+    return out
+
+
+def joins(stretch: list[datetime], start: datetime) -> bool:
+    """`start` continues the stretch, on the same practice day."""
+    return stretch[1] == start and stretch[0].astimezone(OFFICE).date() == start.astimezone(OFFICE).date()
+
+
+def to_c(value: float, unit: str) -> float:
+    return (value - 32) * 5 / 9 if unit == "F" else value
+
+
+def probe_for(key: str, sensors: dict[str, dict]) -> str | None:
+    """The probe sensor of the same unit: "freezer" in its name, or "fridge"/"refrigerator" without "freezer"."""
+    for entity, info in sorted(sensors.items()):
+        text = (entity + " " + info.get("name", "")).lower()
+        if key == "freezer" and "freezer" in text:
+            return entity
+        if key == "fridge" and "freezer" not in text and ("fridge" in text or "refrigerator" in text):
+            return entity
+    return None
+
+
+class DisplayTracker:
+    """Turns single reads into steady values: a new number is only taken once two reads in a row agree, a display
+    that hasn't read cleanly for DISPLAY_STALE_SECONDS is unavailable, and a display/probe difference has to last
+    DISPLAY_MISMATCH_SECONDS before it counts."""
+
+    def __init__(self):
+        self.last_read: dict[str, float | None] = {}
+        self.value: dict[str, float | None] = {}
+        self.good_at: dict[str, float] = {}
+        self.apart_since: dict[str, float | None] = {}
+
+    def update(self, key: str, read: float | None, now: float) -> float | None:
+        if read is not None and (read == self.last_read.get(key) or read == self.value.get(key)):
+            self.value[key], self.good_at[key] = read, now
+        self.last_read[key] = read
+        if now - self.good_at.get(key, -1e18) > DISPLAY_STALE_SECONDS:
+            self.value[key] = None
+        return self.value.get(key)
+
+    def mismatch(self, key: str, difference_c: float | None, now: float) -> bool:
+        if difference_c is None or abs(difference_c) <= DISPLAY_MISMATCH_C:
+            self.apart_since[key] = None
+            return False
+        since = self.apart_since.get(key)
+        if since is None:
+            self.apart_since[key] = since = now
+        return now - since >= DISPLAY_MISMATCH_SECONDS
+
+
 # ------------------------------------------------------------------ the loops
 
 class Agent:
@@ -487,6 +636,7 @@ class Agent:
         host = options.get("console_host") or "192.168.1.1"
         self.ops = PracticeOps(options.get("api_base") or API_BASE, options["practiceops_token"])
         self.always = bool(options.get("ignore_office_hours"))
+        self.temps_always = bool(options.get("temperatures_around_the_clock"))
         sanitizer = Sanitizer(state["salt"])
         akey, nkey = options.get("unifi_access_key"), options.get("unifi_network_key")
         self.access = Access(options.get("access_url") or f"https://{host}:12445", akey) if akey else None
@@ -498,11 +648,31 @@ class Agent:
     def working(self) -> bool:
         return self.always or in_office_hours()
 
+    def working_for(self, name: str) -> bool:
+        """Only the Temperatures loop (temperatures and the check-in) may run outside office hours, and only with
+        temperatures_around_the_clock on."""
+        return (name == "Temperatures" and self.temps_always) or self.working()
+
+    def temperature_mode(self) -> str:
+        return "around_the_clock" if self.temps_always else "office_hours"
+
+    def check_in(self) -> None:
+        """Tell PracticeOps the agent is alive and which temperature mode it is in. A server too old for this call
+        answers 404; that is logged once and the temperatures still go."""
+        try:
+            self.ops.call("/office-agent/check-in", {"version": VERSION, "temperatures_mode": self.temperature_mode()})
+        except Refused:
+            raise
+        except Exception as exc:
+            if not self.state.get("_check_in_logged"):
+                log(f"Check-in: PracticeOps didn't take it ({exc}); temperatures are still sent")
+                self.state["_check_in_logged"] = True
+
     def wait_for_hours(self, name: str) -> None:
-        if self.working():
+        if self.working_for(name):
             return
         log(f"{name}: outside office hours, waiting")
-        while not self.working() and not self.stop.wait(30):
+        while not self.working_for(name) and not self.stop.wait(30):
             pass
         if not self.stop.is_set():
             log(f"{name}: office hours, working")
@@ -600,14 +770,19 @@ class Agent:
         if time.monotonic() - self.state.get("_full", -1e9) >= FULL_EVERY_SECONDS:
             self.state["_full"] = time.monotonic()
             plan = self.ops.call("/office-agent/network/plan") or {}
-            results = []
+            results, refused = [], []
             for call in plan.get("calls") or []:
+                if not network_call_allowed(call.get("method"), call.get("path")):
+                    refused.append(f"{call.get('method')} {call.get('path')}"[:300])
+                    log(f"Network: refused {call.get('method')} {call.get('path')} (not on the allow-list)")
+                    continue
                 try:
                     results.append({"key": call["key"], "data": self.network.call(call["method"], call["path"],
                                                                                   call.get("body"))})
                 except Exception as exc:
                     log(f"Network: {call.get('path')} failed: {exc}")
-            self.ops.call("/office-agent/network/collect", {"now_ms": plan.get("now_ms"), "results": results})
+            self.ops.call("/office-agent/network/collect", {"now_ms": plan.get("now_ms"), "results": results,
+                                                            "refused": refused})
             log(f"Network: dashboard updated ({len(results)} of {len(plan.get('calls') or [])} reads)")
         return max(LIVE_EVERY_SECONDS - (time.monotonic() - started), 1)
 
@@ -621,7 +796,15 @@ class Agent:
             raise
         except Exception as exc:
             log(f"Home Assistant: couldn't send the snapshot: {exc}")
+        if self.temps_always:
+            return TEMPS_EVERY_SECONDS  # the Temperatures loop sends them, around the clock
+        self.check_in()
         return self.temperatures(states)
+
+    # Temperatures around the clock (option on): the check-in, then the temperatures, day and night.
+    def temperatures_step(self):
+        self.check_in()
+        return self.temperatures(self.ha.get("/states"))
 
     # Temperatures: 5-minute averages since the last send (overnight and weekends included).
     def temperatures(self, states: list):
@@ -641,7 +824,8 @@ class Agent:
         if start >= end:
             return TEMPS_EVERY_SECONDS
         readings = []
-        for entity, points in self.ha.history(sorted(sensors), start, end).items():
+        history = self.ha.history(sorted(sensors), start, end)
+        for entity, points in history.items():
             info = sensors.get(entity)
             if info:
                 readings += [{"source_key": entity, "value": v, "unit": info["unit"], "name": info["name"],
@@ -649,11 +833,107 @@ class Agent:
         for i in range(0, len(readings), 500):
             self.ops.call("/stock/temperatures/ingest", {"readings": readings[i:i + 500]})
         self.state["temps_until"] = end.isoformat()
+        try:
+            latest_good = self.note_gaps(sensors, history, start, end)
+        except Exception as exc:  # never holds back the temperatures
+            log(f"SD card: couldn't note the missed readings ({type(exc).__name__}: {exc})")
+            self.state.pop("sd_gaps", None)
+            latest_good = {}
         save_state(self.state)
         if end - start > TEMP_BUCKET * 2:
             log(f"Temperatures: sent {len(readings)} readings for {len(sensors)} sensor(s) since "
                 f"{start.astimezone(OFFICE):%a %H:%M}")
+        self.fill_gaps(sensors, latest_good)
         return TEMPS_EVERY_SECONDS
+
+    # Gaps in the temperatures, from the monitor's SD card (only when sd_log_url is set).
+    def sd_probes(self, sensors: dict) -> dict[str, str]:
+        """{probe sensor: SD card column}. A unit with two matching sensors is left out: the card's column belongs
+        to one of them, and guessing could fill one fridge's log with another's temperatures."""
+        out = {}
+        for key, column in SD_COLUMNS.items():
+            entity = probe_for(key, sensors)
+            if entity is None:
+                continue
+            if probe_for(key, {e: i for e, i in sensors.items() if e != entity}):
+                if self.state.get(f"_sd_two_{key}") is None:
+                    log(f"SD card: more than one {key} temperature sensor in Home Assistant, so {key} gaps stay empty")
+                    self.state[f"_sd_two_{key}"] = True
+                continue
+            out[entity] = column
+        return out
+
+    def note_gaps(self, sensors: dict, history: dict, start: datetime, end: datetime) -> dict[str, datetime]:
+        """Remember the stretches Home Assistant had no reading for (state "sd_gaps"). Returns each probe's latest
+        5 minutes with a good reading. Does nothing without an SD card address."""
+        if not self.options.get("sd_log_url"):
+            self.state.pop("sd_gaps", None)
+            return {}
+        oldest, latest_good, gaps = end - TEMPS_MAX_GAP, {}, {}
+        known = self.state.get("sd_gaps") if isinstance(self.state.get("sd_gaps"), dict) else {}
+        for entity in self.sd_probes(sensors):
+            found = averages(history.get(entity) or [], start, end)
+            if found:
+                latest_good[entity] = found[-1][0] - TEMP_BUCKET / 2
+            stretches = [[datetime.fromisoformat(a), datetime.fromisoformat(b)] for a, b in known.get(entity) or []]
+            for a, b in empty_stretches(start, end, found):
+                if stretches and joins(stretches[-1], a):
+                    stretches[-1][1] = b
+                else:
+                    stretches.append([a, b])
+            stretches = [[max(a, oldest), b] for a, b in stretches if b > oldest]
+            if stretches:
+                gaps[entity] = [[a.isoformat(), b.isoformat()] for a, b in stretches]
+        self.state["sd_gaps"] = gaps
+        return latest_good
+
+    def fill_gaps(self, sensors: dict, latest_good: dict[str, datetime]) -> None:
+        """Send what the SD card has for the remembered stretches, once Home Assistant reads that probe again. In
+        office hours only, after the regular temperatures. A failure is logged once and tried again next time; it
+        never holds back or changes the temperatures themselves."""
+        gaps = self.state.get("sd_gaps")
+        if not self.options.get("sd_log_url") or not gaps or not latest_good or not self.working():
+            return
+        try:
+            files: dict = {}
+            unreadable = None
+            for entity, column in self.sd_probes(sensors).items():
+                for stretch in list(gaps.get(entity) or []):
+                    start, end = (datetime.fromisoformat(t) for t in stretch)
+                    if entity not in latest_good or end > latest_good[entity]:
+                        continue  # still going on
+                    day = start.astimezone(OFFICE).date()
+                    if day not in files:
+                        text = sd_log.fetch(sd_log.day_url(self.options["sd_log_url"], day))
+                        try:
+                            files[day] = sd_log.parse(text) if text is not None else {}
+                        except Exception as exc:  # a damaged file: only its own day stays empty
+                            files[day], unreadable = None, f"{day}: {type(exc).__name__}: {exc}"
+                    if files[day] is None:
+                        continue
+                    if files[day] and column not in files[day]:
+                        unreadable = f"{day}: no {column} column in the file"
+                        continue
+                    # Only the minutes around the stretch, so a day's file isn't walked for every 5 minutes.
+                    rows = [p for p in files[day].get(column, []) if start - TEMP_BUCKET < p[0] < end]
+                    found = averages(sd_log.as_points(rows), start, end)
+                    readings = [{"source_key": entity, "value": v, "unit": "C", "name": sensors[entity]["name"],
+                                 "at": at.isoformat()} for at, v in found]
+                    for i in range(0, len(readings), 500):
+                        self.ops.call("/stock/temperatures/ingest", {"readings": readings[i:i + 500]})
+                    gaps[entity].remove(stretch)
+                    save_state(self.state)
+                    log(f"SD card: {len(readings)} missed reading(s) sent for {sensors[entity]['name']}, "
+                        f"{start.astimezone(OFFICE):%a %b %d %H:%M} to {end.astimezone(OFFICE):%H:%M}"
+                        + ("" if files[day] else " (no file on the card for that day)"))
+            if unreadable:
+                raise ValueError(unreadable)
+            self.state.pop("_sd_log_error", None)
+        except Exception as exc:  # no card, no answer, a file that can't be read, PracticeOps not answering
+            message = f"{type(exc).__name__}: {exc}"
+            if self.state.get("_sd_log_error") != message:
+                log(f"SD card: couldn't fill the missed readings, trying again later ({message})")
+                self.state["_sd_log_error"] = message
 
     # Cameras: a picture every 30 seconds in office hours, and one on each motion / ring / sound.
     def camera_loop(self) -> None:
@@ -745,6 +1025,66 @@ class Agent:
         if files:
             log(f"Cameras: sent {len(files)} event picture(s) from while the office was closed")
 
+    # Fridge and freezer displays: every minute, day and night, all inside the office.
+    def display_step(self, camera: str, displays: dict, tracker: DisplayTracker, probes: dict, now: float) -> dict:
+        """Reads the displays once and updates this App's sensors in Home Assistant. Returns {key: value}."""
+        import display_reader
+        jpeg = self.ha.picture(camera, width=None)
+        reads = (display_reader.read_picture(jpeg, {k: d["box"] for k, d in displays.items()}) if jpeg
+                 else {k: None for k in displays})
+        values, problems = {}, {}
+        for key, d in displays.items():
+            value = values[key] = tracker.update(key, reads.get(key), now)
+            probe_c = difference = None
+            if probes.get(key):
+                st = self.ha.get(f"/states/{probes[key]}") or {}
+                unit = "F" if "F" in str((st.get("attributes") or {}).get("unit_of_measurement") or "") else "C"
+                try:
+                    probe_c = to_c(float(st.get("state")), unit)
+                except (TypeError, ValueError):
+                    probe_c = None
+            if value is not None and probe_c is not None:
+                difference = round(to_c(value, d["unit"]) - probe_c, 1)
+            if tracker.mismatch(key, difference, now):
+                problems[key] = difference
+            self.ha.set_state(f"sensor.{OWN_PREFIX}{key}_display", "unavailable" if value is None else value, {
+                "friendly_name": d["name"], "unit_of_measurement": "°" + d["unit"], "device_class": "temperature",
+                "state_class": "measurement", "icon": "mdi:thermometer", "source": f"Read from {camera}",
+                "probe": probes.get(key), "probe_difference_c": difference})
+        self.ha.set_state(f"binary_sensor.{OWN_PREFIX}display_check", "on" if problems else "off", {
+            "friendly_name": "Display check", "device_class": "problem", "icon": "mdi:thermometer-alert",
+            "units": sorted(problems), "differences_c": problems, "limit_c": DISPLAY_MISMATCH_C})
+        values["_problems"] = problems
+        return values
+
+    def display_loop(self) -> None:
+        camera, displays = display_settings(self.options)
+        tracker, probes, probes_at, shown = DisplayTracker(), {}, -1e9, {}
+        log(f"Displays: reading the {' and '.join(displays)} displays from {camera} every minute")
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                if started - probes_at > 1800:  # which probe sensor belongs to which unit
+                    sensors = self.ha.temperature_sensors(self.ha.get("/states"))
+                    probes, probes_at = {k: probe_for(k, sensors) for k in displays}, started
+                values = self.display_step(camera, displays, tracker, probes, started)
+                for key, d in displays.items():  # log only changes between readable and not
+                    value = values[key]
+                    if shown.get(key) != (value is None):
+                        log(f"Displays: {key} " + ("unavailable (not reading cleanly)" if value is None
+                                                   else f"reads {value:g} °{d['unit']}"))
+                        shown[key] = value is None
+                if bool(values["_problems"]) != shown.get("_check", False):
+                    log("Displays: " + (f"display and probe disagree (°C): {values['_problems']}"
+                                        if values["_problems"] else "displays and probes agree again"))
+                    shown["_check"] = bool(values["_problems"])
+                shown.pop("_error", None)
+            except Exception as exc:  # the camera or Home Assistant restarting: try again next minute
+                if shown.get("_error") != str(exc):
+                    log(f"Displays: {type(exc).__name__}: {exc}")
+                    shown["_error"] = str(exc)
+            self.stop.wait(max(5.0, DISPLAY_EVERY_SECONDS - (time.monotonic() - started)))
+
     def start(self) -> list[threading.Thread]:
         threads = []
         if self.access:
@@ -756,7 +1096,16 @@ class Agent:
         if self.ha:
             threads.append(threading.Thread(target=self.run_loop, args=("Home Assistant", self.home_assistant_step),
                                             daemon=True))
+            if self.temps_always:
+                threads.append(threading.Thread(target=self.run_loop, args=("Temperatures", self.temperatures_step),
+                                                daemon=True))
             threads.append(threading.Thread(target=self.camera_loop, daemon=True))
+            if self.options.get("display_reader", True):
+                try:
+                    import PIL  # noqa: F401 - Pillow decodes the camera pictures
+                    threads.append(threading.Thread(target=self.display_loop, daemon=True))
+                except ImportError:
+                    log("Displays: Pillow isn't installed, so the fridge and freezer displays won't be read")
         for t in threads:
             t.start()
         return threads
@@ -775,8 +1124,9 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    """Only what must survive a restart: the MAC salt and how far temperatures have been sent."""
-    keep = {k: state[k] for k in ("salt", "temps_until") if k in state}
+    """Only what must survive a restart: the MAC salt, how far temperatures have been sent, and the stretches still
+    to be filled from the SD card (only when that is on)."""
+    keep = {k: state[k] for k in ("salt", "temps_until", "sd_gaps") if k in state}
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(keep, f)
@@ -799,6 +1149,7 @@ def main() -> int:
         f"{'set' if agent.access else 'missing (user and card requests will wait)'}. UniFi Network key: "
         f"{'set' if agent.network else 'missing (the network dashboard will not update)'}. Home Assistant and temperatures: "
         f"{'on' if agent.ha else 'off (not running inside Home Assistant)'}."
+        + f" Temperatures and check-in: {'around the clock' if agent.temps_always else 'office hours'}."
         + (" Ignoring office hours (testing)." if agent.always else ""))
     threads = agent.start()
     if not threads:
